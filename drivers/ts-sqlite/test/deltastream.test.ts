@@ -39,6 +39,7 @@ import {
   emptyWalState,
   encodeDeltaSegment,
   encodeShardFile,
+  resyncLocalDb,
   lookupDeltaPage,
 } from "../src/deltastream/wal.ts";
 import { recommendPolicy } from "../src/deltastream/metrics.ts";
@@ -168,6 +169,37 @@ test("delta and shard binary codecs round-trip and reject corruption", () => {
   const badShard = Buffer.from(shard);
   badShard[40] ^= 1;
   assert.throws(() => decodeShardFile(badShard, 4096), /crc32/);
+});
+
+test("local DB resync diffs changed pages and allows VACUUM shrink", async () => {
+  const dir = tempDir("ds-resync-");
+  const localPath = path.join(dir, "local.db");
+  const snapshotPath = path.join(dir, "snapshot.db");
+  const PS = 4096;
+  try {
+    const snapshot = Buffer.concat([
+      Buffer.alloc(PS, 1),
+      Buffer.alloc(PS, 2),
+      Buffer.alloc(PS, 3),
+      Buffer.alloc(PS, 4),
+    ]);
+    const header = Buffer.alloc(PS, 1);
+    header.write("SQLite format 3\0", 0, "ascii");
+    header.writeUInt16BE(PS, 16);
+    const local = Buffer.concat([header, Buffer.alloc(PS, 22), Buffer.alloc(PS, 3)]);
+    fs.writeFileSync(snapshotPath, snapshot);
+    fs.writeFileSync(localPath, local);
+
+    const rr = resyncLocalDb(localPath, snapshotPath, PS);
+    assert.equal(rr.kind, "done");
+    if (rr.kind === "done") {
+      assert.equal(rr.dbSize, 3 * PS);
+      assert.equal(rr.scannedPages, 3);
+      assert.deepEqual([...rr.pages.keys()].sort(), [1, 2]);
+    }
+  } finally {
+    removeDir(dir);
+  }
 });
 
 test("WAL capture coalesces committed frames and ignores torn tails", async () => {

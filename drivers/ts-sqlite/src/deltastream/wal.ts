@@ -35,6 +35,7 @@ export const WAL_HDR = 32;
 export const FRAME_HDR = 24;
 export const WAL_MAGIC = 0x377f0682;
 export const WAL_VERSION = 3007000;
+const SQLITE_MAGIC = Buffer.from("SQLite format 3\0", "ascii");
 
 export const DELTA_MAGIC = "DSDELTA1";
 export const SHARD_MAGIC = "DSSHARD1";
@@ -239,12 +240,12 @@ export function captureWalChanges(
   try {
     fd = fsOpenRead(walPath);
   } catch (e: any) {
-    if (e && e.code === "ENOENT") return empty(prevState, false, 0);
+    if (e && e.code === "ENOENT") return empty(prevState, prevState.valid, 0);
     throw e;
   }
   try {
     const size = fsFstatSize(fd);
-    if (size < WAL_HDR) return empty(prevState, false, size);
+    if (size < WAL_HDR) return empty(prevState, prevState.valid, size);
 
     const hdrBuf = Buffer.allocUnsafe(WAL_HDR);
     if (fsReadFull(fd, hdrBuf, 0, WAL_HDR, 0) < WAL_HDR) return empty(prevState, false, size);
@@ -351,6 +352,103 @@ export function captureWalChanges(
     };
   } finally {
     fsClose(fd);
+  }
+}
+
+export type LocalDbResyncResult =
+  | { kind: "skipped" }
+  | { kind: "unstable" }
+  | {
+      kind: "done";
+      pages: Map<number, Buffer>;
+      dbSize: number;
+      scannedPages: number;
+    };
+
+/**
+ * Reconcile the local hot DB main file with the durable snapshot after a WAL
+ * chain reset, WAL truncation, or on first attach. Returns every differing
+ * page and the real local DB size so checkpointed pages and VACUUM shrinks are
+ * not lost to a WAL reset.
+ */
+export function resyncLocalDb(
+  localDbPath: string,
+  snapshotPath: string,
+  expectedPageSize: number,
+): LocalDbResyncResult {
+  let fd: number;
+  try {
+    fd = fs.openSync(localDbPath, "r");
+  } catch (e: any) {
+    if (e && e.code === "ENOENT") return { kind: "skipped" };
+    throw e;
+  }
+  try {
+    const stBefore = fs.fstatSync(fd);
+    if (stBefore.size < 100) return { kind: "skipped" };
+    const headerBefore = Buffer.allocUnsafe(100);
+    if (fsReadFull(fd, headerBefore, 0, 100, 0) < 100) return { kind: "unstable" };
+    if (!headerBefore.subarray(0, 16).equals(SQLITE_MAGIC)) return { kind: "skipped" };
+    const rawPs = headerBefore.readUInt16BE(16);
+    const headerPageSize = rawPs === 1 ? 65536 : rawPs;
+    if (
+      headerPageSize < 512 ||
+      headerPageSize > 65536 ||
+      (headerPageSize & (headerPageSize - 1)) !== 0
+    ) {
+      throw new Error(`invalid SQLite page size ${headerPageSize} in ${localDbPath}`);
+    }
+    if (expectedPageSize > 0 && headerPageSize !== expectedPageSize) {
+      throw new Error(
+        `local DB page_size ${headerPageSize} does not match snapshot page_size ${expectedPageSize}`,
+      );
+    }
+    const pageSize = expectedPageSize > 0 ? expectedPageSize : headerPageSize;
+    if (stBefore.size < pageSize) return { kind: "skipped" };
+    if (stBefore.size % pageSize !== 0) return { kind: "unstable" };
+    const localPages = stBefore.size / pageSize;
+
+    let snapFd: number;
+    try {
+      snapFd = fs.openSync(snapshotPath, "r");
+    } catch (e: any) {
+      throw new Error(`open ${snapshotPath}: ${e?.message ?? e}`);
+    }
+    try {
+      const snapSize = fs.fstatSync(snapFd).size;
+      const pages = new Map<number, Buffer>();
+      const localBuf = Buffer.allocUnsafe(pageSize);
+      const snapBuf = Buffer.allocUnsafe(pageSize);
+      for (let pgno = 1; pgno <= localPages; pgno++) {
+        const off = (pgno - 1) * pageSize;
+        if (fsReadFull(fd, localBuf, 0, pageSize, off) < pageSize) return { kind: "unstable" };
+        const hasSnap =
+          off + pageSize <= snapSize && fsReadFull(snapFd, snapBuf, 0, pageSize, off) === pageSize;
+        if (!hasSnap || !snapBuf.equals(localBuf)) {
+          pages.set(pgno, Buffer.from(localBuf));
+        }
+      }
+      const stAfter = fs.fstatSync(fd);
+      if (
+        stAfter.size !== stBefore.size ||
+        stAfter.mtimeMs !== stBefore.mtimeMs ||
+        stAfter.ctimeMs !== stBefore.ctimeMs
+      ) {
+        return { kind: "unstable" };
+      }
+      const headerAfter = Buffer.allocUnsafe(100);
+      if (
+        fsReadFull(fd, headerAfter, 0, 100, 0) < 100 ||
+        !headerAfter.equals(headerBefore)
+      ) {
+        return { kind: "unstable" };
+      }
+      return { kind: "done", pages, dbSize: stBefore.size, scannedPages: localPages };
+    } finally {
+      fs.closeSync(snapFd);
+    }
+  } finally {
+    fs.closeSync(fd);
   }
 }
 

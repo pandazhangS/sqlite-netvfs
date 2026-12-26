@@ -16,6 +16,7 @@ use crate::format::{
     state_json, Lease, PublisherPolicy, SnapshotApplyState,
 };
 use crate::lease::{renew_lease, verify_fence};
+use crate::resync::{resync_from_local_db, ResyncOutcome, ResyncResult};
 use crate::time::iso8601_utc;
 use crate::wal::{CaptureLimits, WalCaptureState, WalFollower};
 
@@ -68,6 +69,8 @@ pub struct Counters {
     pub recovered_patches: u64,
     pub recovered_pages: u64,
     pub recovered_bytes: u64,
+    pub resyncs: u64,
+    pub resync_pages: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -118,10 +121,18 @@ pub struct Publisher {
     pub staged_commits: u64,
     pub staged_db_size: u64,
     pub staged_first_capture_at: u64,
+    pub resync_pending: bool,
     pub paused: bool,
     pub fenced: bool,
     pub fenced_reason: Option<String>,
+    initial_resync_done: bool,
+    local_db_path: Option<PathBuf>,
     last_renew_ms: u64,
+}
+
+fn local_db_from_wal(wal_path: &Path) -> Option<PathBuf> {
+    let raw = wal_path.as_os_str().to_string_lossy();
+    raw.strip_suffix("-wal").map(PathBuf::from)
 }
 
 impl Publisher {
@@ -132,6 +143,7 @@ impl Publisher {
             4096
         };
         let wal_follower = WalFollower::new(&opts.wal_path);
+        let local_db_path = local_db_from_wal(&opts.wal_path);
         Self {
             durable_dir: opts.durable_dir,
             snapshot_path: opts.snapshot_path,
@@ -150,9 +162,12 @@ impl Publisher {
             staged_commits: 0,
             staged_db_size: 0,
             staged_first_capture_at: 0,
+            resync_pending: false,
             paused: false,
             fenced: false,
             fenced_reason: None,
+            initial_resync_done: false,
+            local_db_path,
             last_renew_ms: opts.now_ms,
         }
     }
@@ -191,7 +206,9 @@ impl Publisher {
         Ok(())
     }
 
-    /// Capture newly committed WAL frames into the staged page map.
+    /// Capture newly committed WAL frames into the staged page map. When the
+    /// WAL chain resets or disappears, reconcile the local hot DB main file
+    /// against `snapshot.db` first so checkpointed frames cannot be lost.
     pub fn capture_once(&mut self, now: u64) -> Result<bool, PublishError> {
         if self.fenced {
             return Ok(false);
@@ -207,16 +224,79 @@ impl Publisher {
             max_bytes: Some(remaining_bytes),
             max_frames: None,
         };
+        let prev_state = self.wal_state.clone();
         let res = self
             .wal_follower
-            .capture(&self.wal_state, &limits)
+            .capture(&prev_state, &limits)
             .map_err(|m| PublishError::new("ERR_WAL_CAPTURE", m))?;
-        self.wal_state = res.state;
+
+        let need_resync = !self.initial_resync_done
+            || self.resync_pending
+            || ((res.chain_reset || res.unlinked) && prev_state.valid);
+        let mut resync_out: Option<ResyncOutcome> = None;
+        if need_resync {
+            let outcome = match self.local_db_path.clone() {
+                Some(local_db) => {
+                    resync_from_local_db(&local_db, &self.snapshot_path, self.page_size)
+                }
+                None => Ok(ResyncResult::Skipped),
+            };
+            match outcome {
+                Ok(ResyncResult::Done(out)) => {
+                    self.resync_pending = false;
+                    self.initial_resync_done = true;
+                    self.counters.resyncs += 1;
+                    self.counters.resync_pages += out.pages.len() as u64;
+                    resync_out = Some(out);
+                }
+                Ok(ResyncResult::Skipped) => {
+                    self.resync_pending = false;
+                    self.initial_resync_done = true;
+                }
+                Ok(ResyncResult::Unstable) => {
+                    self.resync_pending = true;
+                    return Ok(false);
+                }
+                Err(m) => return Err(PublishError::new("ERR_RESYNC", m)),
+            }
+        }
+
+        let gap_without_new_header = prev_state.valid
+            && (res.unlinked
+                || (res.chain_reset
+                    && res.commits == 0
+                    && res.state.valid
+                    && res.state.salt_hex == prev_state.salt_hex
+                    && res.state.magic == prev_state.magic
+                    && res.state.page_size == prev_state.page_size));
+        self.wal_state = if gap_without_new_header {
+            WalCaptureState::empty()
+        } else {
+            res.state
+        };
         if res.chain_reset {
             self.counters.chain_resets += 1;
         }
+
+        let mut progressed = false;
+        if let Some(out) = resync_out {
+            let max_page =
+                ((out.db_size + self.page_size as u64 - 1) / self.page_size as u64) as u32;
+            self.staged.retain(|pgno, _| *pgno <= max_page);
+            let new_size = out.db_size != self.state.db_size;
+            let had_new_pages = !out.pages.is_empty();
+            for (pgno, page) in out.pages {
+                self.staged.insert(pgno, page);
+            }
+            self.staged_db_size = if new_size { out.db_size } else { 0 };
+            if self.staged_first_capture_at == 0 && self.has_staged() {
+                self.staged_first_capture_at = now;
+            }
+            progressed |= had_new_pages || new_size;
+        }
+
         if res.pages.is_empty() && res.db_size_bytes == 0 && res.commits == 0 {
-            return Ok(false);
+            return Ok(progressed);
         }
         if self.staged_first_capture_at == 0 {
             self.staged_first_capture_at = now;
@@ -345,6 +425,20 @@ impl Publisher {
                 break;
             }
         }
+        let mut resync_attempts = 0;
+        while self.resync_pending && resync_attempts < 256 {
+            resync_attempts += 1;
+            let _ = self.capture_once(now)?;
+            if self.resync_pending {
+                std::thread::yield_now();
+            }
+        }
+        if self.resync_pending {
+            return Err(PublishError::new(
+                "ERR_RESYNC",
+                "local database kept changing during resync",
+            ));
+        }
         if self.has_staged() {
             if let Some(f) = self.flush_patch(now)? {
                 out.flushed += 1;
@@ -378,6 +472,8 @@ impl Publisher {
         self.paused = false;
         self.wal_state = WalCaptureState::empty();
         self.reset_staged();
+        self.initial_resync_done = false;
+        self.resync_pending = false;
     }
 
     /// Renew the lease every max(200ms, ttl/3), matching the TS heartbeat.
@@ -415,8 +511,14 @@ impl Publisher {
     }
 
     pub fn pending_bytes(&self) -> u64 {
+        let resync = if self.resync_pending {
+            self.page_size as u64
+        } else {
+            0
+        };
         self.pending_wal_bytes()
             .saturating_add(self.staged_estimated_bytes())
+            .saturating_add(resync)
     }
 
     pub fn status_json(&self, now: u64) -> Value {
@@ -430,6 +532,7 @@ impl Publisher {
             "fenced": self.fenced,
             "fenced_reason": self.fenced_reason,
             "paused": self.paused,
+            "resync_pending": self.resync_pending,
             "staged_pages": self.staged.len(),
             "staged_bytes": self.staged_estimated_bytes(),
             "staged_commits": self.staged_commits,

@@ -153,8 +153,15 @@ impl DbGate {
         self.wal_salt.store(salt, Ordering::Relaxed);
         self.pending_wal_hint
             .store(publisher.pending_wal_bytes(), Ordering::Relaxed);
-        self.staged_bytes
-            .store(publisher.staged_estimated_bytes(), Ordering::Relaxed);
+        let staged =
+            publisher
+                .staged_estimated_bytes()
+                .saturating_add(if publisher.resync_pending {
+                    publisher.page_size as u64
+                } else {
+                    0
+                });
+        self.staged_bytes.store(staged, Ordering::Relaxed);
         self.seq.store(publisher.state.seq, Ordering::Relaxed);
         self.db_size
             .store(publisher.state.db_size, Ordering::Relaxed);

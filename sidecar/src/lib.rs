@@ -6,8 +6,10 @@
 
 pub mod control;
 pub mod crc32;
+pub mod downgrade;
 pub mod format;
 pub mod lease;
 pub mod publisher;
+pub mod resync;
 pub mod time;
 pub mod wal;

@@ -44,6 +44,8 @@ import {
   SP_CNT_PATCHES_WRITTEN,
   SP_CNT_PATCH_JOURNAL_BYTES,
   SP_CNT_PRUNED_PATCHES,
+  SP_CNT_RESYNC_PAGES,
+  SP_CNT_RESYNCS,
   SP_CNT_SNAPSHOT_APPLY_BYTES,
   SP_CNT_WAL_FRAMES,
   SP_ERROR_SEQ,
@@ -74,7 +76,7 @@ import {
   type WorkerPatchTelemetry,
 } from "./snapshot-publisher-shared.ts";
 import type { Lease } from "./types.ts";
-import { captureWalChanges, emptyWalState, encodeDeltaSegment } from "./wal.ts";
+import { captureWalChanges, emptyWalState, encodeDeltaSegment, resyncLocalDb } from "./wal.ts";
 import type { WalCaptureState } from "./wal.ts";
 
 interface PublisherWorkerData {
@@ -125,6 +127,8 @@ let stagedCommits = 0;
 let stagedDbSize = 0;
 let stagedFirstCaptureAt = 0;
 let pendingCaptureMs = 0;
+let initialResyncDone = false;
+let resyncPending = false;
 let fenced = false;
 let paused = false;
 let stopped = false;
@@ -187,7 +191,7 @@ function localUsage(): {
   const pol = policyNow();
   const hotBytes = fileAllocatedBytes(localPath);
   const walBytes = fileSize(walPath);
-  const stagedBytes = stagedEstimatedBytes();
+  const stagedBytes = stagedEstimatedBytes() + (resyncPending ? pageSize : 0);
   const usedBytes = hotBytes + walBytes + stagedBytes;
   return {
     hotBytes,
@@ -253,15 +257,57 @@ function captureOnce(): boolean {
   const pol = policyNow();
   const remainingPages = Math.max(1, pol.maxPages - stagedPages.size);
   const remainingBytes = Math.max(pageSize, pol.maxBytes - stagedEstimatedBytes());
+  const prevState = walState;
   const tCapture = performance.now();
-  const res = captureWalChanges(walPath, walState, {
+  const res = captureWalChanges(walPath, prevState, {
     maxPages: remainingPages,
     maxBytes: remainingBytes,
   });
   const captureMs = performance.now() - tCapture;
-  walState = res.state;
+
+  const needResync =
+    !initialResyncDone || resyncPending || (res.chainReset && prevState.valid);
+  let resync: { pages: Map<number, Buffer>; dbSize: number } | null = null;
+  if (needResync) {
+    const rr = resyncLocalDb(localPath, snapshotPath, pageSize);
+    if (rr.kind === "unstable") {
+      resyncPending = true;
+      return false;
+    }
+    resyncPending = false;
+    initialResyncDone = true;
+    if (rr.kind === "done") {
+      resync = { pages: rr.pages, dbSize: rr.dbSize };
+      Atomics.add(nums, SP_CNT_RESYNCS, 1n);
+      Atomics.add(nums, SP_CNT_RESYNC_PAGES, BigInt(rr.pages.size));
+    }
+  }
+
+  const gapWithoutNewHeader =
+    res.chainReset &&
+    prevState.valid &&
+    res.commits === 0 &&
+    res.state.valid &&
+    res.state.saltHex === prevState.saltHex &&
+    res.state.magic === prevState.magic &&
+    res.state.pageSize === prevState.pageSize;
+  walState = gapWithoutNewHeader ? emptyWalState() : res.state;
   if (res.chainReset) Atomics.add(nums, SP_CNT_CHAIN_RESETS, 1n);
-  if (res.pages.size === 0 && res.dbSizeBytes === 0 && res.commits === 0) return false;
+
+  let progressed = false;
+  if (resync) {
+    const maxPage = Math.ceil(resync.dbSize / pageSize);
+    for (const pgno of Array.from(stagedPages.keys())) {
+      if (pgno > maxPage) stagedPages.delete(pgno);
+    }
+    for (const [pgno, page] of resync.pages) stagedPages.set(pgno, page);
+    const sizeChanged = resync.dbSize !== state.db_size;
+    stagedDbSize = sizeChanged ? resync.dbSize : 0;
+    if (stagedFirstCaptureAt === 0 && hasStaged()) stagedFirstCaptureAt = Date.now();
+    progressed = resync.pages.size > 0 || sizeChanged;
+  }
+
+  if (res.pages.size === 0 && res.dbSizeBytes === 0 && res.commits === 0) return progressed;
   pendingCaptureMs += captureMs;
   if (stagedFirstCaptureAt === 0) stagedFirstCaptureAt = Date.now();
   for (const [pgno, page] of res.pages) stagedPages.set(pgno, page);
@@ -402,6 +448,14 @@ function drainAllAndFlush(): void {
     const progressed = captureOnce();
     if (!progressed) break;
   }
+  let resyncAttempts = 0;
+  while (resyncPending && resyncAttempts < 256) {
+    resyncAttempts++;
+    captureOnce();
+  }
+  if (resyncPending) {
+    throw new Error("local database kept changing during resync");
+  }
   if (hasStaged()) flushPatch();
   markSynced(genBefore);
   updateUsageShared();
@@ -422,7 +476,7 @@ function autoTick(): void {
     }
   }
   updateUsageShared();
-  if (drained && !hasStaged()) markSynced(genBefore);
+  if (drained && !hasStaged() && !resyncPending) markSynced(genBefore);
 }
 
 function ack(cmdId: number, status: number): void {
@@ -447,6 +501,8 @@ function handleCommand(cmd: number, cmdId: number): void {
       paused = false;
       walState = emptyWalState();
       resetStaged();
+      initialResyncDone = false;
+      resyncPending = false;
       pendingCaptureMs = 0;
       Atomics.store(nums, SP_SYNCED_GEN, BigInt(Number(Atomics.load(nums, SP_WRITE_GEN))));
       Atomics.store(nums, SP_LAST_SYNC_OK_AT_MS, BigInt(Date.now()));

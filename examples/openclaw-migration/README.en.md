@@ -215,10 +215,21 @@ Takeaways:
 
 ### Phase 3: rollback
 
-1. Stop the new deployment (prevent double writers).
+1. Stop the new deployment (prevent double writers), sidecar first and then Gateway.
 2. Restore from the pre-Phase-1 backup/original PVC (SQLite snapshots are single files: replace the file and delete stale `-wal/-shm` in the directory; use atomic rename + fsync).
-3. Start the old deployment, run `openclaw doctor --full-integrity-check` and a business smoke test.
-4. State the RPO explicitly: writes that reached the new DB during the switch window but are not in the pre-migration backup will be lost; for zero loss keep the service read-only/stopped during the cutover window until acceptance passes.
+3. When rolling back to the latest post-migration state instead of the pre-migration backup: copy each durable `snapshot.db` back to its OpenClaw state/agent path. Those files persist a `journal_mode=wal` header, and the older OpenClaw deployment on NFS (rollback/DELETE default for network filesystems) cannot open a bare WAL-mode DB directly. Convert them back first:
+   ```bash
+   # Prefer the Rust sidecar's built-in downgrade subcommand (bundled SQLite, no Python needed):
+   netvfs-sidecar downgrade <openclaw-data-dir>
+   # checkpoints the WAL, switches to PRAGMA journal_mode=DELETE, runs quick_check/integrity_check,
+   # removes empty -wal/-shm/-journal leftovers and verifies header format versions (1, 1);
+   # use --dry-run to inspect journal_mode, header versions and sidecars first,
+   # and --full-integrity for integrity_check.
+   # For Python-only environments, the standalone script performs the same conversion:
+   python3 scripts/sqlite_to_delete_mode.py <openclaw-data-dir>
+   ```
+4. Run `python3 examples/openclaw-migration/tools/openclaw_preflight.py <openclaw-data-dir>` to confirm `journal=delete` and no `-wal/-shm` leftovers, then start the old deployment and run `openclaw doctor --full-integrity-check` plus a business smoke test.
+5. State the RPO explicitly: writes that reached the new DB during the switch window but are not in the pre-migration backup will be lost; for zero loss keep the service read-only/stopped during the cutover window until acceptance passes.
 
 ---
 

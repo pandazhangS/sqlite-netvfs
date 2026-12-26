@@ -1,10 +1,11 @@
 //! Native (Rust) publisher sidecar for sqlite-netvfs SnapshotApply.
 //!
 //! Subcommands:
-//!   seed    copy a SQLite snapshot into durableDir and write state.json/policy.json
-//!   run     acquire the lease, tail the local hot WAL, publish patches/snapshot/state
-//!   restore recover pending patches, then copy snapshot.db onto a local hot DB path
-//!   ctl     send one control command (status|ping|flush|pause|resume|stop|drain)
+//!   seed      copy a SQLite snapshot into durableDir and write state.json/policy.json
+//!   run       acquire the lease, tail the local hot WAL, publish patches/snapshot/state
+//!   restore   recover pending patches, then copy snapshot.db onto a local hot DB path
+//!   ctl       send one control command (status|ping|flush|pause|resume|stop|drain)
+//!   downgrade switch SQLite DB(s) or directory trees back to rollback DELETE mode
 //!
 //! On Unix SIGTERM/SIGINT trigger a final WAL drain, flush and lease release
 //! before exit; `--drain-timeout-ms` keeps publishing for a bounded window so
@@ -24,6 +25,7 @@ use serde_json::json;
 use netvfs_sidecar::control::{
     start_control_server, start_gate_http, Shared, DEFAULT_SYNC_STALL_TIMEOUT_MS,
 };
+use netvfs_sidecar::downgrade::{downgrade_paths, DowngradeOptions};
 use netvfs_sidecar::format::{
     atomic_copy_file, atomic_write_file, read_durable_policy, read_state, state_json,
     valid_page_size, write_policy_snapshot, PolicyOverrides, PublisherPolicy, SnapshotApplyState,
@@ -96,6 +98,17 @@ netvfs-sidecar ctl --control ADDR [--timeout-ms N] [--expect-unfenced]
   server finish budget) are used; the reply arrives after the sidecar has
   flushed and released its lease.
 
+netvfs-sidecar downgrade PATH [PATH ...] [--dry-run] [--full-integrity]
+  Downgrade helper: convert SQLite file(s) or directory trees back to rollback
+  journal_mode=DELETE so the default OpenClaw NFS deployment can open the bare
+  DBs. Stop the sidecar and every writer first. For each database: checkpoint
+  and truncate any WAL, switch PRAGMA journal_mode=DELETE, run quick_check
+  (integrity_check with --full-integrity), remove empty -wal/-shm/-journal
+  leftovers, fsync, and verify the header format versions are (1, 1).
+  Directories are scanned recursively for *.db/*.sqlite/*.sqlite3 files that
+  carry a SQLite header. Prints one JSON report; --dry-run only reports the
+  current journal_mode, header versions, and sidecars without modifying files.
+
 ";
 
 const BOOL_FLAGS: &[&str] = &[
@@ -105,6 +118,8 @@ const BOOL_FLAGS: &[&str] = &[
     "expect-unfenced",
     "require-gate",
     "no-state-db",
+    "dry-run",
+    "full-integrity",
     "help",
     "version",
 ];
@@ -420,6 +435,35 @@ fn cmd_ctl(parsed: &Parsed) -> Result<(), String> {
         || (parsed.flag("expect-unfenced") && fenced)
         || (parsed.flag("require-gate") && gate_open != Some(true))
     {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+fn cmd_downgrade(parsed: &Parsed) -> Result<(), String> {
+    let paths: Vec<String> = parsed.positional.iter().skip(1).cloned().collect();
+    if paths.is_empty() {
+        return Err("downgrade requires at least one SQLite file or directory path".into());
+    }
+    let options = DowngradeOptions {
+        dry_run: parsed.flag("dry-run"),
+        full_integrity: parsed.flag("full-integrity"),
+    };
+    let report = downgrade_paths(&paths, &options);
+    if report.targets == 0 && report.errors.is_empty() {
+        return Err("no SQLite database files found".into());
+    }
+    let mut body = json!({
+        "ok": report.ok,
+        "cmd": "downgrade",
+        "dry_run": options.dry_run,
+        "files": report.files,
+    });
+    if !report.errors.is_empty() {
+        body["errors"] = json!(report.errors);
+    }
+    println!("{}", body);
+    if !report.ok {
         std::process::exit(1);
     }
     Ok(())
@@ -1969,6 +2013,7 @@ fn main() {
         "run" => cmd_run(&parsed),
         "restore" => cmd_restore(&parsed),
         "ctl" => cmd_ctl(&parsed),
+        "downgrade" => cmd_downgrade(&parsed),
         other => Err(format!("unknown subcommand '{}'", other)),
     };
     if let Err(message) = result {

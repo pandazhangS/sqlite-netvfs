@@ -69,6 +69,8 @@ export const SP_CNT_PRUNED_PATCHES = 25;
 export const SP_CNT_CHAIN_RESETS = 26;
 export const SP_CNT_CAPTURED_COMMITS = 27;
 export const SP_CNT_WAL_FRAMES = 28;
+export const SP_CNT_RESYNCS = 29;
+export const SP_CNT_RESYNC_PAGES = 30;
 export const SP_NUM_WORDS = 40;
 
 export const SP_TEXT_BYTES = 4096;

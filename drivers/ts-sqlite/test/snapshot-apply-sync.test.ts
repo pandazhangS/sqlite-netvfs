@@ -1145,6 +1145,80 @@ test("SnapshotApplySync adopts durableDbPath state.db across repeated native/Sna
   removeDir(dir);
 });
 
+test("SnapshotApplySync resyncs pages checkpointed out of the WAL before capture", () => {
+  const dir = tempDir("nv-snapsync-resync-");
+  const durableDir = path.join(dir, "resync-durable");
+  const localPath = path.join(dir, "resync-local", "hot.db");
+  const db = openSnapshotApplyDatabaseSync({
+    localPath,
+    fastLocalPath: true,
+    durableDir,
+    leaseTtlMs: 5000,
+    tickIntervalMs: 10,
+    autoStart: false,
+  });
+  try {
+    db.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT NOT NULL)");
+    db.prepare("INSERT INTO t(v) VALUES(?)").run("before");
+    db.flush();
+    assert.ok(db.getState().seq >= 1);
+
+    // A fast committed write gets checkpointed and its WAL truncated before
+    // the publisher worker gets a capture tick. The local main DB has it.
+    db.prepare("INSERT INTO t(v) VALUES(?)").run("checkpointed");
+    db.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+    assert.equal(fs.existsSync(`${localPath}-wal`) ? fs.statSync(`${localPath}-wal`).size : 0, 0);
+    db.flush();
+
+    const rows = snapshotRows(db.snapshotPath, "SELECT v FROM t ORDER BY id");
+    assert.deepEqual(rows.map((r) => r.v), ["before", "checkpointed"]);
+    const stats = db.stats();
+    assert.ok(stats.counters.resyncs >= 1, `resyncs=${stats.counters.resyncs}`);
+    assert.equal(quickCheck(db.snapshotPath), "ok");
+  } finally {
+    db.close();
+  }
+  removeDir(dir);
+});
+
+test("SnapshotApplySync resyncs VACUUM shrink after WAL reset", () => {
+  const dir = tempDir("nv-snapsync-vacuum-");
+  const durableDir = path.join(dir, "vacuum-durable");
+  const db = openSnapshotApplyDatabaseSync({
+    localPath: path.join(dir, "vacuum-local", "hot.db"),
+    fastLocalPath: true,
+    durableDir,
+    leaseTtlMs: 5000,
+    tickIntervalMs: 10,
+    autoStart: false,
+  });
+  let sizeAfter = 0;
+  try {
+    db.exec("CREATE TABLE big(id INTEGER PRIMARY KEY, pad BLOB)");
+    const ins = db.prepare("INSERT INTO big(pad) VALUES(?)");
+    const buf = Buffer.alloc(2048, 7);
+    for (let i = 0; i < 256; i++) ins.run(buf);
+    db.flush();
+    const sizeBefore = db.getState().db_size;
+    assert.ok(sizeBefore > 256 * 1024, `sizeBefore=${sizeBefore}`);
+
+    db.exec("DELETE FROM big");
+    db.exec("VACUUM");
+    db.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+    db.flush();
+    const state = db.getState();
+    sizeAfter = state.db_size;
+    assert.ok(sizeAfter < sizeBefore, `expected shrink: before=${sizeBefore} after=${sizeAfter}`);
+    assert.equal(fs.statSync(db.snapshotPath).size, sizeAfter);
+    assert.equal(quickCheck(db.snapshotPath), "ok");
+    assert.ok(db.stats().counters.resyncs >= 1);
+  } finally {
+    db.close();
+  }
+  assert.equal(sizeAfter > 0, true);
+  removeDir(dir);
+});
+
 test("SnapshotApplySync checkpoints native WAL commits left after a killed writer on re-entry", () => {
   const dir = tempDir("nv-snapsync-native-wal-");
   const durableDir = path.join(dir, "pvc-state");

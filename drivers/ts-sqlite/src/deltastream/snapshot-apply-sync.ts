@@ -75,7 +75,7 @@ import {
   type PublisherSyncResult,
 } from "./snapshot-publisher-host.ts";
 import type { WorkerPatchTelemetry } from "./snapshot-publisher-shared.ts";
-import { captureWalChanges, decodeDeltaSegment, emptyWalState, encodeDeltaSegment, type WalCaptureState } from "./wal.ts";
+import { captureWalChanges, decodeDeltaSegment, emptyWalState, encodeDeltaSegment, resyncLocalDb, type WalCaptureState } from "./wal.ts";
 import { applyPagesToSnapshot, estimatePatchBytes, patchFileName } from "./snapshot-patch-io.ts";
 
 export type SnapshotApplySyncOptions = SnapshotApplyOptions & {
@@ -339,6 +339,8 @@ export class SnapshotApplySyncDatabase {
     recoveredPatches: 0,
     recoveredPages: 0,
     recoveredBytes: 0,
+    resyncs: 0,
+    resyncedPages: 0,
   };
 
   private opts: SnapshotApplySyncOptions;
@@ -361,6 +363,8 @@ export class SnapshotApplySyncDatabase {
   private stagedDbSize = 0;
   private stagedFirstCaptureAt = 0;
   private pendingCaptureMs = 0;
+  private initialResyncDone = false;
+  private resyncPending = false;
   private queryPlans = new Map<string, { uses_index: number; explain_plan: string } | null>();
   private coldHistoryBudget: number;
   private startedAt = performance.now();
@@ -1280,15 +1284,57 @@ export class SnapshotApplySyncDatabase {
     const maxBytes = Math.max(this.pageSize, Math.floor(this.policy.max_delta_bytes));
     const remainingPages = Math.max(1, maxPages - this.stagedPages.size);
     const remainingBytes = Math.max(this.pageSize, maxBytes - this.stagedEstimatedBytes());
+    const prevState = this.walState;
     const tCapture = performance.now();
-    const res = captureWalChanges(this.walPath, this.walState, {
+    const res = captureWalChanges(this.walPath, prevState, {
       maxPages: remainingPages,
       maxBytes: remainingBytes,
     });
     const captureMs = performance.now() - tCapture;
-    this.walState = res.state;
+
+    const needResync =
+      !this.initialResyncDone || this.resyncPending || (res.chainReset && prevState.valid);
+    let resync: { pages: Map<number, Buffer>; dbSize: number } | null = null;
+    if (needResync) {
+      const rr = resyncLocalDb(this.localPath, this.snapshotPath, this.pageSize);
+      if (rr.kind === "unstable") {
+        this.resyncPending = true;
+        return false;
+      }
+      this.resyncPending = false;
+      this.initialResyncDone = true;
+      if (rr.kind === "done") {
+        resync = { pages: rr.pages, dbSize: rr.dbSize };
+        this.statsCounter.resyncs++;
+        this.statsCounter.resyncedPages += rr.pages.size;
+      }
+    }
+
+    const gapWithoutNewHeader =
+      res.chainReset &&
+      prevState.valid &&
+      res.commits === 0 &&
+      res.state.valid &&
+      res.state.saltHex === prevState.saltHex &&
+      res.state.magic === prevState.magic &&
+      res.state.pageSize === prevState.pageSize;
+    this.walState = gapWithoutNewHeader ? emptyWalState() : res.state;
     if (res.chainReset) this.statsCounter.chainResets++;
-    if (res.pages.size === 0 && res.dbSizeBytes === 0 && res.commits === 0) return false;
+
+    let progressed = false;
+    if (resync) {
+      const maxPage = Math.ceil(resync.dbSize / this.pageSize);
+      for (const pgno of Array.from(this.stagedPages.keys())) {
+        if (pgno > maxPage) this.stagedPages.delete(pgno);
+      }
+      for (const [pgno, page] of resync.pages) this.stagedPages.set(pgno, page);
+      const sizeChanged = resync.dbSize !== this.state.db_size;
+      this.stagedDbSize = sizeChanged ? resync.dbSize : 0;
+      if (this.stagedFirstCaptureAt === 0 && this.hasStaged()) this.stagedFirstCaptureAt = Date.now();
+      progressed = resync.pages.size > 0 || sizeChanged;
+    }
+
+    if (res.pages.size === 0 && res.dbSizeBytes === 0 && res.commits === 0) return progressed;
     this.pendingCaptureMs += captureMs;
     if (this.stagedFirstCaptureAt === 0) this.stagedFirstCaptureAt = Date.now();
     for (const [pgno, page] of res.pages) this.stagedPages.set(pgno, page);
@@ -1458,6 +1504,16 @@ export class SnapshotApplySyncDatabase {
       }
       if (!progressed) break;
     }
+    if (forceFlush) {
+      let resyncAttempts = 0;
+      while (this.resyncPending && resyncAttempts < 256) {
+        resyncAttempts++;
+        this.captureOnce();
+      }
+      if (this.resyncPending) {
+        throw new Error("local database kept changing during resync");
+      }
+    }
     if (forceFlush && this.hasStaged()) {
       if (this.flushPatch()) flushed++;
     }
@@ -1619,8 +1675,8 @@ export class SnapshotApplySyncDatabase {
         this.checkpointLocal();
       }
       if (this.backpressured && !this.driver.isTransaction) this.drainLocalPressure();
-      if (drained && !this.hasStaged()) this.watchdog.noteSuccess();
-      else if (this.hasStaged()) this.watchdog.notePending();
+      if (drained && !this.hasStaged() && !this.resyncPending) this.watchdog.noteSuccess();
+      else if (this.hasStaged() || this.resyncPending) this.watchdog.notePending();
       this.watchdog.check();
     } catch (e: any) {
       this.lastError = `${e?.code || e?.name || "Error"}: ${e?.message || e}`;

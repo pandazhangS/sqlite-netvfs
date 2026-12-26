@@ -15,5 +15,6 @@ name = "netvfs-sidecar"
 path = "src/main.rs"
 
 [dependencies]
+rusqlite = { version = "0.31", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

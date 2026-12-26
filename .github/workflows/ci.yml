@@ -25,3 +25,14 @@ jobs:
       - name: Run TypeScript driver tests
         working-directory: drivers/ts-sqlite
         run: node --test test/*.test.ts
+
+  sidecar-tests:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test and build Rust sidecar
+        working-directory: sidecar
+        run: |
+          cargo test --locked
+          cargo build --release --locked
+          ./target/release/netvfs-sidecar --version

@@ -55,6 +55,7 @@ fn wal_follower_drains_unlinked_wal_then_resets_on_new_chain() {
     let r2 = follower.capture(&r1.state, &limits).unwrap();
     assert_eq!(r2.commits, 1);
     assert!(!r2.chain_reset);
+    assert!(r2.unlinked);
     assert_eq!(r2.pages.len(), 2);
     assert_eq!(r2.pages[&1], p3);
     assert_eq!(r2.pages[&3], p4);

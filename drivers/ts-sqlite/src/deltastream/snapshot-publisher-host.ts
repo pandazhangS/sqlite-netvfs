@@ -31,6 +31,8 @@ import {
   SP_CNT_PATCHES_WRITTEN,
   SP_CNT_PATCH_JOURNAL_BYTES,
   SP_CNT_PRUNED_PATCHES,
+  SP_CNT_RESYNC_PAGES,
+  SP_CNT_RESYNCS,
   SP_CNT_SNAPSHOT_APPLY_BYTES,
   SP_CNT_WAL_FRAMES,
   SP_CTRL_WORDS,
@@ -72,6 +74,8 @@ export interface PublisherCounterSnapshot {
   snapshotApplyBytes: number;
   metadataBytes: number;
   prunedPatches: number;
+  resyncs: number;
+  resyncedPages: number;
 }
 
 export interface PublisherHostOptions {
@@ -130,6 +134,8 @@ const COUNTER_SLOTS: Array<[number, keyof PublisherCounterSnapshot]> = [
   [SP_CNT_SNAPSHOT_APPLY_BYTES, "snapshotApplyBytes"],
   [SP_CNT_METADATA_BYTES, "metadataBytes"],
   [SP_CNT_PRUNED_PATCHES, "prunedPatches"],
+  [SP_CNT_RESYNCS, "resyncs"],
+  [SP_CNT_RESYNC_PAGES, "resyncedPages"],
 ];
 
 export const PUBLISHER_COUNTER_KEYS: Array<keyof PublisherCounterSnapshot> = COUNTER_SLOTS.map(
@@ -184,6 +190,8 @@ export class PublisherWorkerHost {
     snapshotApplyBytes: 0,
     metadataBytes: 0,
     prunedPatches: 0,
+    resyncs: 0,
+    resyncedPages: 0,
   };
 
   constructor(opts: PublisherHostOptions) {

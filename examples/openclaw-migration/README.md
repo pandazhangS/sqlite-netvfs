@@ -213,10 +213,20 @@ OpenClaw 使用 Node.js 内置 `node:sqlite`（`DatabaseSync` 同步接口）。
 
 ### 阶段 3：回滚
 
-1. 停止新部署实例（防止双写）。
+1. 停止新部署实例（防止双写），先停 sidecar 再停 Gateway。
 2. 用阶段 1 之前的原目录备份/原 PVC 恢复（SQLite 快照为单文件，直接替换并删除同目录残留 `-wal/-shm`；使用原子 rename + fsync）。
-3. 启动旧部署，执行 `openclaw doctor --full-integrity-check` 与业务冒烟。
-4. 明确 RPO：切换窗口内写入新库但未进入迁移前备份的数据会丢失；如需零丢失，停写窗口内保持只读/停写直到验收通过。
+3. 如果回滚到 Go/SnapshotApply 迁移后的最新状态：从 durable 根目录把各 `snapshot.db` 还原到 OpenClaw 对应的 state/agent 路径；这些库头持久的是 `journal_mode=wal`，NFS 上旧 OpenClaw（网络盘默认 rollback/DELETE）不能直接打开，需先执行降级转换（可对单文件或整个数据目录递归）：
+   ```bash
+   # 优先用 Rust sidecar 内置的降级子命令（内嵌 SQLite，无需 Python）：
+   netvfs-sidecar downgrade <openclaw-data-dir>
+   # 会 checkpoint WAL、切到 PRAGMA journal_mode=DELETE、执行 quick_check/integrity_check、
+   # 清理空的 -wal/-shm/-journal，并校验 SQLite 头读写版本为 (1, 1)；
+   # --dry-run 可先查看当前 journal_mode、头版本与旁文件，--full-integrity 使用 integrity_check。
+   # 手边只有 Python 时，也可运行独立脚本完成同样转换：
+   python3 scripts/sqlite_to_delete_mode.py <openclaw-data-dir>
+   ```
+4. 用 `python3 examples/openclaw-migration/tools/openclaw_preflight.py <openclaw-data-dir>` 确认 `journal=delete`、无残留 `-wal/-shm`，再启动旧部署并执行 `openclaw doctor --full-integrity-check` 与业务冒烟。
+5. 明确 RPO：切换窗口内写入新库但未进入迁移前备份的数据会丢失；如需零丢失，停写窗口内保持只读/停写直到验收通过。
 
 ---
 

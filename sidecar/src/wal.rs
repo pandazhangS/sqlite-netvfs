@@ -151,6 +151,10 @@ pub struct WalCaptureResult {
     pub commits: u64,
     pub frames: u64,
     pub chain_reset: bool,
+    /// The WAL path was unlinked while this capture drained committed frames
+    /// from the still-open inode. The main DB may already hold checkpointed
+    /// pages that need a ReSync even when no new WAL header appeared.
+    pub unlinked: bool,
     pub wal_size: u64,
 }
 
@@ -162,6 +166,7 @@ fn empty_result(state: WalCaptureState, chain_reset: bool, wal_size: u64) -> Wal
         commits: 0,
         frames: 0,
         chain_reset,
+        unlinked: false,
         wal_size,
     }
 }
@@ -228,7 +233,7 @@ pub fn capture_wal_changes(
     match File::open(wal_path) {
         Ok(file) => capture_from_open_file(&file, prev_state, limits),
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            Ok(empty_result(prev_state.clone(), false, 0))
+            Ok(empty_result(prev_state.clone(), prev_state.valid, 0))
         }
         Err(e) => Err(format!("open {}: {}", wal_path.display(), e)),
     }
@@ -244,7 +249,7 @@ fn capture_from_open_file(
         .map_err(|e| format!("stat WAL: {}", e))?
         .len();
     if size < WAL_HDR {
-        return Ok(empty_result(prev_state.clone(), false, size));
+        return Ok(empty_result(prev_state.clone(), prev_state.valid, size));
     }
     let mut cursor = file;
     let mut hdr_buf = [0u8; WAL_HDR as usize];
@@ -393,6 +398,7 @@ fn capture_from_open_file(
         commits,
         frames: consumed_frames,
         chain_reset,
+        unlinked: false,
         wal_size: size,
     })
 }
@@ -483,7 +489,10 @@ impl WalFollower {
                     // inode, then drop it so the next call opens the path.
                     let res = capture_from_open_file(&held.file, prev_state, limits);
                     self.held = None;
-                    return res;
+                    return res.map(|mut r| {
+                        r.unlinked = true;
+                        r
+                    });
                 }
             }
         }
@@ -500,7 +509,7 @@ impl WalFollower {
                     });
                 }
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                    return Ok(empty_result(prev_state.clone(), false, 0));
+                    return Ok(empty_result(prev_state.clone(), prev_state.valid, 0));
                 }
                 Err(e) => return Err(format!("open {}: {}", self.path.display(), e)),
             }

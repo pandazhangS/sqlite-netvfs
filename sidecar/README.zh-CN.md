@@ -6,7 +6,8 @@ sqlite-netvfs SnapshotApply 增量同步的原生发布 sidecar（[`docs/zh-CN/i
 - sidecar 独占租约与 PVC 上的 `durableDir`，tail `<db>-wal`，把增量应用到 `snapshot.db` 并推进 `state.json`；
 - sidecar 在应用运行期间不改动本地热库，应用不需要包装器或 N-API addon；
 - 单库模式用 `--durable-dir/--wal-path`，durable 为空且本地热库存在时启动自动 bootstrap（`--local-db` 可覆盖推导路径）；OpenClaw 多 agent 模式用 `--agents-root/--durable-root`，运行期递归发现新库（含 subagent 动态创建的库），并自动管理全局 `state/openclaw.sqlite`（映射到 `<durable-root>/.state/openclaw.sqlite`；`--state-db` 覆盖、`--no-state-db` 关闭），自动 seed、恢复缺失本地库，并对全部受管库聚合出同步门禁；
-- `--gate-listen` 提供 HTTP `/ready`（200/503）与 `/live`（始终 200），供主容器 readiness 与 sidecar liveness 使用；`ctl ping`/`ctl gate` 不取 publisher 锁。
+- `--gate-listen` 提供 HTTP `/ready`（200/503）与 `/live`（始终 200），供主容器 readiness 与 sidecar liveness 使用；`ctl ping`/`ctl gate` 不取 publisher 锁；
+- `downgrade` 子命令（内嵌 SQLite，无需 Python）离线把 SQLite 库或整个数据目录从 WAL 转回 rollback `DELETE` 模式，用于降级回 NFS 默认的 OpenClaw 部署。
 
 ## Rust 版本与构建
 
@@ -15,12 +16,12 @@ sqlite-netvfs SnapshotApply 增量同步的原生发布 sidecar（[`docs/zh-CN/i
 | Edition | 2021 |
 | MSRV | `Cargo.toml` 中 `rust-version = "1.71"`（依赖链 `serde_json` → `zmij` 要求 1.71；`Cargo.lock` 为 v3 格式） |
 | 已验证工具链 | `rustc 1.71.0`（MSRV，Ubuntu 24.04 + vendored 依赖）、`rustc 1.94.0`（本地 Windows）、`rustc 1.98.0`（远程 Ubuntu 24.04） |
-| 依赖 | 仅 `serde 1` + `serde_json 1`（提交 `Cargo.lock`） |
-| Release 二进制 | `netvfs-sidecar 0.1.0`，Ubuntu 24.04 x86_64 glibc（≥ 2.34）约 1.1 MiB。Release `v0.2.5` 及之后以 `netvfs-sidecar-0.1.0-linux-x86_64` 资产发布（发布流程先跑 `cargo test --locked` 再构建）；也可用 `cargo build --release` 或 `docker build` 本地构建。 |
+| 依赖 | `serde 1` + `serde_json 1` + `rusqlite 0.31`（`bundled`，内嵌 SQLite amalgamation，供 `downgrade` 使用；提交 `Cargo.lock`） |
+| Release 二进制 | `netvfs-sidecar 0.1.0`，Ubuntu 24.04 x86_64 glibc（≥ 2.34）；内嵌 bundled SQLite 后体积大于早期未内嵌时的约 1.1 MiB。Release `v0.2.5` 及之后以 `netvfs-sidecar-0.1.0-linux-x86_64` 资产发布（发布流程先跑 `cargo test --locked` 再构建）；也可用 `cargo build --release` 或 `docker build` 本地构建（构建阶段需要 C 编译器，`rust:1.98-slim-bookworm` 已包含）。 |
 
 ```bash
 cd sidecar
-cargo test                 # Windows 55 项，Linux 66 项（unix socket/SIGTERM 测试仅 cfg(unix)）
+cargo test                 # Windows 64 项，Linux 75 项（unix socket/SIGTERM 测试仅 cfg(unix)）
 cargo build --release      # target/release/netvfs-sidecar
 docker build -t netvfs-sidecar:0.1.0 .   # rust:1.98-slim-bookworm 构建 → debian:bookworm-slim 运行
 cd .. && node sidecar/test/node-interop.ts   # 需先执行 cargo build（debug 二进制）
@@ -28,7 +29,7 @@ cd .. && node sidecar/test/node-interop.ts   # 需先执行 cargo build（debug 
 
 Node 24 互通结果：`{"ok":true,"flow":"sidecar-node-interop","seq":5,"db_size":16384,"page_size":4096,"patch_files":["patch-00000005.dsp"],"lease_released":true,"checkpoints_verified":5}`。
 
-测试构成：`tests/golden.rs`（7，跨语言 fixtures，`testdata/` 由 TS 实现生成）、`tests/lease.rs`（7 Windows / 8 Linux）、`tests/publisher.rs`（14）、`tests/control_tcp.rs`（2）、`tests/control_unix.rs`（0 Windows / 2 Linux）、`tests/restore.rs`（2）、`tests/ctl_cli.rs`（6 Windows / 7 Linux）、`tests/shutdown.rs`（0 Windows / 5 Linux：`ctl stop` 最终 flush 并释放租约、SIGTERM 最终 flush、SIGTERM + drain-timeout、`ctl drain` quiet 与 timeout）、`tests/wal_unlink.rs`（0 Windows / 2 Linux）、`tests/gate.rs`（7：零库/零写入保持 open、WAL 未读与 flush 后恢复、发布停滞计 staged、多库聚合、stale WAL 尾帧与复用帧槽、fence、ping/live 锁隔离）、`tests/dynamic_agents.rs`（4：多 agent 动态发现与缺失本地库恢复、仅 codex-home 嵌套库、全新 OpenClaw `state/openclaw.sqlite` 自动发现与恢复、`--state-db`/`--no-state-db` 与启动 seed）、`tests/single_bootstrap.rs`（3：空 durable 从本地库自动 bootstrap、缺失本地库失败且不遗留租约、`--local-db` 覆盖），另加 3 项库单元测试。
+测试构成：`tests/golden.rs`（7，跨语言 fixtures，`testdata/` 由 TS 实现生成）、`tests/lease.rs`（7 Windows / 8 Linux）、`tests/publisher.rs`（14）、`tests/control_tcp.rs`（2）、`tests/control_unix.rs`（0 Windows / 2 Linux）、`tests/restore.rs`（2）、`tests/ctl_cli.rs`（6 Windows / 7 Linux）、`tests/shutdown.rs`（0 Windows / 5 Linux：`ctl stop` 最终 flush 并释放租约、SIGTERM 最终 flush、SIGTERM + drain-timeout、`ctl drain` quiet 与 timeout）、`tests/wal_unlink.rs`（0 Windows / 2 Linux）、`tests/gate.rs`（7：零库/零写入保持 open、WAL 未读与 flush 后恢复、发布停滞计 staged、多库聚合、stale WAL 尾帧与复用帧槽、fence、ping/live 锁隔离）、`tests/dynamic_agents.rs`（4：多 agent 动态发现与缺失本地库恢复、仅 codex-home 嵌套库、全新 OpenClaw `state/openclaw.sqlite` 自动发现与恢复、`--state-db`/`--no-state-db` 与启动 seed）、`tests/single_bootstrap.rs`（3：空 durable 从本地库自动 bootstrap、缺失本地库失败且不遗留租约、`--local-db` 覆盖）、`tests/resync.rs`（5：WAL 链重置/截断/删除后的 ReSync、VACUUM 收缩、缺失/空库跳过、直接页 diff）、`tests/downgrade.rs`（4：WAL 库 checkpoint 后转 DELETE 并保留行、目录递归/跳过非 SQLite/`--dry-run`、非法与缺失路径、CLI JSON 与退出码），另加 3 项库单元测试。
 
 Dockerfile 在 `rust:1.98-slim-bookworm` 中执行 `cargo build --release --locked`，运行镜像为 `debian:bookworm-slim`，只包含 `/usr/local/bin/netvfs-sidecar`；`ENTRYPOINT ["/usr/local/bin/netvfs-sidecar"]`，Kubernetes `args` 直接写子命令（`run`、`ctl` 等）。`.dockerignore` 排除 `target/`、测试与 fixtures。
 
@@ -47,8 +48,8 @@ durableDir/
 - **`.dsp` 布局**：32 字节头（`DSDELTA1`、u32 LE version=1、page_size、page_count、reserved=0、u64 LE db_size），按 pgno 升序的 `u32 LE pgno + page[page_size]`，末尾 u32 LE **CRC-32（IEEE 802.3 / zlib）**，覆盖前面所有字节。注意这是 IEEE CRC-32，与 `netvfs.so` 页校验使用的 CRC32C 不是同一个算法。
 - **发布顺序**：`verifyFence` → 原子写 `patch-NNNNNNNN.dsp` → 应用到 `snapshot.db`（`pwrite`、`set_len(db_size)`、`fsync`）→ 原子写 `state.json`（字段序 `seq, db_size, page_size, updated_at`）→ 清理旧 patch（保留最新 1 个）→ 清空 staged。原子写 = 临时文件 + fsync + rename + 父目录 fsync。
 - **租约**：`owner.json` + `leases/claim-<epoch>`；`epoch` 跳过所有已存在的 claim/manifest/rev/owner epoch。同一进程域（hostname + boot_id + pid_ns）内死 PID 立即回收；跨域需等租约到期（`--wait-lease-ms` 默认 `ttl + 2000`）或用 `--takeover` 接管。续期间隔 `max(200, ttl/3)` ms；只有 token + epoch 都匹配才删除 `owner.json`。fence 原因：`owner_missing`、`owner_changed`、`lease_expired`。
-- **WAL 捕获**：复刻 TS `captureWalChanges`——pending 帧跨提交保留，只有完整提交帧进入发布集，limits 在提交边界检查，salt 变化重置链（`chain_resets`），硬扫描上限 16,000,000 帧。启动时从当前 WAL 起始位置重新扫描。
-- **进程正常退出时 WAL 被删除（Node/SQLite 关闭）**：Unix 上 sidecar 在两次 tick 之间保持 `-wal` 文件描述符打开。最后一个 SQLite 连接关闭时会把 WAL checkpoint 进主库并 unlink `-wal`；sidecar 发现路径消失或 inode（`dev`/`ino`）变化后，先把已打开但已 unlink 的 inode 中剩余已提交帧全部读出并暂存，再释放该 fd；随后同路径新建的 WAL 因 salt 不同按 chain reset 处理。非 Unix 平台仍是每次 tick 重新 open，两次 tick 之间被提交又删除的帧可能丢失。
+- **WAL 捕获与 ReSync**：复刻 TS `captureWalChanges`——pending 帧跨提交保留，只有完整提交帧进入发布集，limits 在提交边界检查，salt 变化重置链（`chain_resets`），硬扫描上限 16,000,000 帧。启动（首次 capture）以及检测到 WAL 链重置/截断/消失（包括 checkpoint 后 WAL 被复用或删除）时，sidecar 会把本地热库主文件与 `snapshot.db` 做页级 diff（`resync`），把 checkpoint 进主库但侧车尚未发布的页补进发布集，并用本地库的真实文件大小推进 `db_size`（允许 VACUUM 收缩）。若扫描期间本地库发生变化（`mtime`/大小/头页变化），本轮放弃并在下一次 tick 重试，`resync_pending` 会计入 pending 字节与 gate。计数：`resyncs`、`resync_pages`。
+- **进程正常退出时 WAL 被删除（Node/SQLite 关闭）**：Unix 上 sidecar 在两次 tick 之间保持 `-wal` 文件描述符打开。最后一个 SQLite 连接关闭时会把 WAL checkpoint 进主库并 unlink `-wal`；sidecar 发现路径消失或 inode（`dev`/`ino`）变化后，先把已打开但已 unlink 的 inode 中剩余已提交帧全部读出并暂存，再释放该 fd；随后同路径新建的 WAL 因 salt 不同按 chain reset 处理。非 Unix 平台仍每次 tick 重新 open，两次 tick 之间被提交又删除的帧由下一次捕获的 WAL 重置检测触发主库页级 ReSync 补齐。
 - **恢复**：`run`（及 `restore`）开始前把 `seq > state.seq` 的 `patch-NNNNNNNN.dsp` 重放到 `snapshot.db` 并清理旧 patch。
 - **策略**：`DEFAULT ← 持久化 policy.json ← CLI 参数`。`local_storage_limit_bytes` 为协议兼容而持久化并在 `policy.json`/`status` 中展示，sidecar 本身不强制执行（本地卷由应用侧负责）。
 
@@ -89,6 +90,14 @@ netvfs-sidecar restore --durable-dir DIR --target FILE [--ttl-ms N --wait-lease-
 netvfs-sidecar ctl --control ADDR [--timeout-ms N] [--expect-unfenced]
   [--require-gate] [--drain-timeout-ms N --drain-quiet-ms N --finish-timeout-ms N]
   [COMMAND]                 COMMAND: status | ping | gate | flush | pause | resume | stop | drain
+
+netvfs-sidecar downgrade PATH [PATH ...] [--dry-run] [--full-integrity]
+  降级命令：把 SQLite 文件或目录树（递归扫描 *.db/*.sqlite/*.sqlite3，按
+  SQLite 文件头过滤）转回 rollback journal_mode=DELETE。先停 sidecar 与所有
+  写者。每个库依次 checkpoint/TRUNCATE WAL、切 PRAGMA journal_mode=DELETE、
+  执行 quick_check（--full-integrity 用 integrity_check）、删除空的
+  -wal/-shm/-journal、fsync 并校验文件头读写版本为 (1, 1)。输出单个 JSON
+  报告；--dry-run 只报告当前 journal_mode、头版本与旁文件，不改文件。
 ```
 
 典型流程：
@@ -267,7 +276,7 @@ spec:
 
 ## 本仓库验证
 
-- Rust 测试：Ubuntu 24.04（rustc 1.98.0）66/66 通过；Windows（rustc 1.94.0）55/55 通过。新增 `tests/single_bootstrap.rs`（3）与 `tests/dynamic_agents.rs` 中的 2 项 state DB 用例；本轮未重跑 MSRV 1.71.0 全量测试（上一版测试曾在 MSRV 1.71.0 通过）。
+- Rust 测试：GitHub Actions `ci.yml` 的 `sidecar-tests` 任务在 Ubuntu 24.04 执行 `cargo test --locked` 与 release 构建（75 项）；新增 `tests/resync.rs`（5）与 `tests/downgrade.rs`（4）。`downgrade` 内嵌 bundled SQLite，构建阶段需要 C 编译器；本轮未重跑 MSRV 1.71.0 全量测试。
 - Node 24 互通（`sidecar/test/node-interop.ts`）：捕获 5 次提交，发布 `patch-00000005.dsp`，校验 `state.json` 与 `snapshot.db`，租约已释放。
 - k3s 上真实 OpenClaw `2026.10.9` 端到端（2026-12-24）：`seed` 421,224,448 B agent 库耗时 1.6 s；Gateway 通过 WS 返回 `health`/`sessions.list`/`chat.history`；`chat.send` 追加第二条 user 消息；sidecar 发布 8 个 patch（清理 7 个，`seq=8`，`snapshot.db` 421,228,544 B）；`restore` 耗时 1.7 s 且 SHA-256 与快照一致；Gateway 从恢复后的本地库重启，WS 探针仍返回两条消息。见 [`../examples/openclaw-migration/results/openclaw-sidecar-k3s-20261224.json`](../examples/openclaw-migration/results/openclaw-sidecar-k3s-20261224.json) 与 [`../docs/zh-CN/validation-report.md`](../docs/zh-CN/validation-report.md) §22。
 - k3s 上用 `v0.2.5` 发布二进制复跑（2026-12-24）：发布的 `netvfs-sidecar-0.1.0-linux-x86_64` 捕获 12 次提交并写成 9 个 patch（`seq=10`、`db_size=421,240,832`）；Gateway SIGTERM 后 durable 快照与正常关闭的本地库逐字节一致（`SHA-256 9b429fbd…ab4d66f5`，0 页不同）；`restore` 耗时 1.0 s，冷重启后的 WS 探针 5/5 通过且历史完整。同一 Pod 内确定性的 Node 24 `node:sqlite` 测试在下一个 2 s tick 前由 `DatabaseSync.close()` 删除 `-wal`/`-shm`，sidecar 从已 unlink 的 inode 排空提交，发布 `seq=2`，`restore` 返回 `seed`/`row1`/`row2` 且 `integrity_check=ok`。见 [`../examples/openclaw-migration/results/openclaw-sidecar-k3s-20261224-v3.json`](../examples/openclaw-migration/results/openclaw-sidecar-k3s-20261224-v3.json) 与 §22.3。
@@ -283,7 +292,8 @@ spec:
 **sidecar 自身约束**：
 
 - 单库模式在 durable 为空且本地库已存在时会在启动时自动 bootstrap（复制本地库并继续捕获 WAL）；本地库此时尚不存在则启动失败，需要重启 sidecar 或改用多 agent 模式。多 agent 模式会对发现的本地库（含全局 `state/openclaw.sqlite`）自动 seed（durable 不完整时拒绝覆盖并报错）。每个 `durableDir` 只允许一个 sidecar，PVC 只由 sidecar 写入。
-- sidecar 必须在应用写满并 checkpoint/截断 WAL 之前采到提交。WAL 游标在内存中；重启后从当前 WAL 起始位置重扫，仍在 WAL 中的提交可以恢复，但 sidecar 停机期间发生的 WAL 重置/截断会丢失已被 checkpoint 掉的帧。在 Unix 上 sidecar 存活期间的正常关闭（删除 `-wal`）通过排空已打开未链接 inode 处理（见上文「进程正常退出时 WAL 被删除」）。
+- WAL 游标在内存中；checkpoint/截断/复用 WAL 时，只要本地热库主文件仍然存在，sidecar 下一次 capture 检测到链重置或 WAL 消失后会用主库 vs `snapshot.db` 的页级 ReSync 补回未发布的 checkpoint 页，并在首次启动时也会做一次对账。若本地热库在 sidecar 读到之前已被删除/重建（例如 Pod 漂移到新节点后空 `emptyDir` 从 durable 恢复再覆盖本地），最后一次已发布 state 之后的本地写入仍会丢失；这时依赖已有 patch/快照的 RPO 语义。在 Unix 上正常关闭（删除 `-wal`）仍优先通过排空已打开未链接 inode 处理（见上文「进程正常退出时 WAL 被删除」）。
+- **降级回 NFS 默认部署（DELETE 模式）**：durable 里的 `snapshot.db` 或恢复出的本地库可能仍带 `journal_mode=wal` 的持久头；直接放到 NFS 给旧 OpenClaw 使用前，先停 sidecar/Gateway，用 `netvfs-sidecar downgrade <目标库或目录>` 把库转回 rollback `DELETE` 模式（checkpoint WAL、切换 `journal_mode=DELETE`、`quick_check`、清理空 `-wal/-shm` 并校验头部格式版本为 1/1；`--dry-run` 先检查、`--full-integrity` 使用 `integrity_check`）。独立脚本 `python3 scripts/sqlite_to_delete_mode.py` 提供同等能力，适用于手边只有 Python 的环境。
 - 没有进程内写门禁：与形态 A 不同，应用无法在 `ERR_FENCED`/`ERR_SYNC_STALE` 时拒绝写入。sidecar 提供 HTTP 同步门禁（`/ready`）与 `ctl gate`/`ping`/`--require-gate`，用于主容器 readiness、Service 摘流量与告警；它不会阻止未修改的应用继续写本地库。`local_storage_limit_bytes` 也不强制执行。
 - 多 agent 模式的动态发现按 `--discover-interval-ms` 周期扫描（深度 ≤ 8；`state/openclaw.sqlite` 按配置的路径单独探测），新库在下一次扫描时 seed 并加入门禁；扫描间隔内的新库尚未受管。首次 seed 复制当前主库文件后从 WAL 头捕获仍在 WAL 中的提交。`openclaw.json` 等配置/密钥文件不在同步范围内；全局 state 库可通过 `--no-state-db` 关闭管理。
 - 门禁窗口从首次观测到 `pending_bytes > 0` 起算；`pending_bytes = max(实时未读 WAL 字节, 最近捕获提示) + staged 估算字节`。stale WAL 尾帧不计入未读字节。`fenced`/`stopping` 或任一库超过 `--sync-stall-timeout-ms` 时门禁关闭；零库/零写入保持 open。
