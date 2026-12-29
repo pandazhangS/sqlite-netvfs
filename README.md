@@ -48,7 +48,8 @@ sqlite-netvfs/
 │  ├─ data-guarantees.md           # what is verified, what is not
 │  ├─ nfs-lab.md                   # reproduce the NFSv4.2 test endpoint with Docker
 │  ├─ s3-object-store.md           # optional S3 object-store durable backend (design, implementation notes, k3s MinIO lab)
-│  └─ zh-CN/                       # Chinese translations (plus sqlite-netvfs-adoption-validation-v2.md)
+│  ├─ roadmap.md                   # follow-up roadmap (incl. GlideFS-style flattening for S3 incremental fragmentation)
+│  └─ zh-CN/                       # Chinese translations (plus sqlite-netvfs-adoption-validation-v2.md and roadmap.md)
 └─ examples/
    ├─ python_open.py
    ├─ k8s/                         # generic PVC manifests (RWO, RWX NFS, local-hot)

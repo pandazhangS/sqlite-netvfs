@@ -831,6 +831,23 @@ Rust 验证：Ubuntu 24.04（rustc 1.98.0）61/61、Windows（rustc 1.94.0）50/
 
 **范围与限制。** 验证使用真实 OpenClaw 镜像与 Gateway，但运行在 Ubuntu Docker + ext4 bind mount 上，不是 k3s/NFS；sidecar 与 Gateway 为共享 bind mount 的独立容器，单副本。未配置模型 provider，只验证用户消息与状态落库，模型生成不在范围；持续模型 turn、多用户并发、SIGKILL/宽限期到期、掉电、多副本写入、`openclaw.json` 等配置文件的同步均未覆盖。单库自动 bootstrap 只处理启动时已存在的本地库，不等待运行期才出现的库；全新 Pod 若 sidecar 先启动，应使用多 agent 模式或在本地库出现后重启单库 sidecar。首次 seed 复制当前主库文件后从 WAL 头捕获帧，seed 与活跃写入并发的边界仍由现有测试与本次真实写入覆盖，未做 SQLite 备份 API 级并发验证。
 
+## 26. 可选 S3 后端 k3s MinIO 端到端验证（2026-12-29）
+
+**环境。** Ubuntu k3s 控制面节点 `extvdiadmin-vmware-virtual-platform`（`10.254.254.105`，Ubuntu 24.04.2，k8s `v1.30.5+k3s1`，Docker 29.6.1）；namespace `netvfs-s3-lab` 内单副本 MinIO（`minio/minio:latest` digest `sha256:1dce27c4…be6ad3`，`RELEASE.2024-12-18T13-15-44Z`）挂在 `local-path` 1 GiB PVC 上，只暴露 ClusterIP Service；一个 `s3-lab` Pod 运行 Python SQLite 写入器（WAL + `synchronous=NORMAL`、`wal_autocheckpoint=0`，每 200 ms 插入一行约 800 B）和 `netvfs-sidecar`。sidecar 镜像 `netvfs-sidecar:s3` 由 `docker build -t netvfs-sidecar:s3 sidecar` 构建（`rust:1.98-slim-bookworm`，`cargo build --release --locked --features s3`），image ID `sha256:02506943…e3185c`，二进制 SHA-256 `b0eb09e0d6f3d8a42e6f645ee4ec65e404614469287c3ad9309b21dafd0c4c2e`（11,213,872 B，`netvfs-sidecar 0.1.0`）。`/hot` 与 `/cache` 为 `emptyDir`；恢复校验在独立 Pod 中下载到 `/restore` 后执行。镜像先 `docker save` 后 `k3s ctr -n k8s.io images import` 导入节点 containerd。
+
+**本轮吸收与修复。** 快进吸收 `daidaiJ/main` 的 6 个提交到 `8ad25fb`（v0.2.8 + 可选 S3 后端 + k3s MinIO 实验清单/脚本）。首轮运行发现 `s3-lab` 在 MinIO Pod 调度前启动，sidecar 能力探测连接失败后按 fail closed 退出（exit code 2，`ERR_SIDECAR`）；清单新增 `wait-bucket` init 容器（`minio/mc` 等待 `mc ls lab/netvfs-s3-lab`）后解决。第二轮运行在 `scripts/s3-k3s-check.sh:45` 报 `timeout: unbound variable`（`set -u` 下同一 `local` 声明行展开顺序问题），拆分为独立 `local` 语句后解决。
+
+| 步骤 | 操作与观察 |
+|---|---|
+| 1. 清单与就绪 | `scripts/s3-k3s-check.sh` 生成 `s3://netvfs-s3-lab/verify-1798504682-215968` 运行参数；MinIO rollout 完成、bucket-init Job 完成、`s3-lab` 2/2 Ready，初始 `/ready` 200 |
+| 2. 初始 flush 与 S3 状态 | `ctl flush` 返回 `ok=true`、`seq=3`、`revision=4`、本批 `patch_bytes=20536`、`pages=5`；`status` 报告 `backend=s3`、`gate_open=true`、`state.patch_count=3`、`state.patch_bytes=53408`、`state.db_size=28672`、`upload.patches_uploaded=3`、`state_writes=3`、`failures=0`、`lease.generation=1`、`cache.valid=true` |
+| 3. 故障注入（MinIO 缩到 0 副本） | 应用继续写入；`/ready` 返回 **503**，`ctl gate` 报告 `open=false`、`reason=sync_stalled`、`pending_bytes=69772`（其中 `staged_bytes=53336`、`inflight_bytes=16436`）、`unsynced_ms=8777`、`fenced=false`、`seq=3` |
+| 4. MinIO 恢复与门禁恢复 | `scale --replicas=1` 并 rollout 完成后 `/ready` 回到 **200**；`ctl flush` 返回 `ok=true`、`seq=8`、`revision=9`、`pages=4`、`patch_bytes=16436`；`status` 报告 `upload.patches_uploaded=8`、`patch_bytes_uploaded=205288`、`state_writes=8`、`failures=3`、`retries=3`、`lease.renewals=1`、`renew_failures=1`、`cache.size=122880`、RPO 窗口结束 |
+| 5. 最终 flush 与强删 Pod | 强删前应用行数 112；`ctl flush` 返回 `ok=true`、`seq=9`、`revision=10`、`patches_written=9`、`patch_journal_bytes=221724`；随后 `kubectl delete pod s3-lab --grace-period=0 --force`，`/hot` 与 `/cache` 随 `emptyDir` 丢失 |
+| 6. 全新 Pod 从 S3 恢复 | 独立 Pod 执行 `restore --takeover --integrity-check quick`：`ok=true`、`backend=s3`、`bytes=126976`、`patches_applied=11`、`state.seq=11`、`state.revision=12`；验证容器输出 `rows=115 expected_min=112 integrity=ok`，恢复行数不少于强删前 112 行，`PRAGMA integrity_check=ok`；脚本输出 `S3 k3s verification PASSED` |
+
+**范围与清理。** 验证单库、单写入器、合成 Python 负载，覆盖能力探测（端点不可达时 fail closed）、空远端自动 seed、WAL 捕获与 `state.json` CAS、租约续期、上传停滞门禁 503/恢复、无本地热库的 restore 与 `integrity_check`；链长到 11 个 patch（< 64），未触发基线续期与 GC 删除路径；未测试真实 OpenClaw Gateway、多 agent 22 库、真实托管 S3 端点、TLS、跨区域延迟、断电或 SIGKILL 注入、并发接管竞争。实验 namespace、PVC（local-path PV 随 PVC 删除）、宿主机 Docker/containerd 实验镜像和 `/tmp` 临时文件在验证后清理。归档：[`../../examples/k8s/results/s3-minio-k3s-20261229.json`](../../examples/k8s/results/s3-minio-k3s-20261229.json)。
+
 ## 限制
 
 - 真实 NFSv4.2 回环实验（§1–§11）使用同主机 Docker 容器；覆盖内核 NFS 服务端/客户端与真实协议路径，但没有物理网络 RTT、服务端重启或网络分区。
@@ -838,4 +855,5 @@ Rust 验证：Ubuntu 24.04（rustc 1.98.0）61/61、Windows（rustc 1.94.0）50/
 - 未压测 RWO 块设备（Ceph RBD / Longhorn）；未压测 Litestream sidecar。真实 OpenClaw 二进制验证（§18）覆盖 Gateway WebSocket 的 `health`/`sessions.list`/`chat.history`、`doctor`/`session-sqlite inspect` 与冷重启持久性（本地 XFS 与 NFSv4.2 PVC），未覆盖模型生成写路径的持续并发 turn、断电或故障注入；真实 Gateway 通过 netvfs SnapshotApply shim 的多句柄并发接入仍失败（§18.3）。
 - k3s 验证（§12）是跨节点的：NFSv4.2 服务端运行在 Ubuntu server 节点 `10.254.254.105` 的特权容器中，PV 由 CentOS Stream 9 worker `10.254.254.103` 挂载，Pod 固定调度在该 worker，流量经过物理 `10.254.254.0/24` 网络。覆盖 PV/PVC 与 Pod 挂载路径、内核 NFS 客户端、单容器 NFS 服务端与固定单写者 Pod；服务端重启、网络分区、断电与外部存储仍未验证。
 - 形态 B sidecar e2e（§22.2–§22.3）覆盖单个 agent 库（421 MB）、WS health/sessions/chat.history、`chat.send` 追加 user 消息、发布 patch 到 NFS、Gateway 正常关闭后的逐字节一致 durable 快照、restore、Gateway 冷重启，以及确定性的 Node 24 正常关闭 WAL unlink 排空；§22.5 的多 agent 运行覆盖 `agents/` 下 22 个库（含运行期动态创建的 subagent/codex-home 库）、五场景同步门禁、stale WAL 尾帧修复与 4 个恢复样本的 `integrity_check=ok`；§25 的真实 OpenClaw 镜像全新 Pod 运行覆盖全局 `state/openclaw.sqlite` 与 `agents/` 动态库的发现、空 durable 自动 seed、发布及空 `/hot` 自动恢复（8 个库，50/50 断言）。仍未覆盖持续模型 turn、多用户并发、掉电、多副本写入、`openclaw.json` 配置同步，以及单库模式等待运行期才出现的本地库。Pod 删除 e2e（§22.4）使用合成 Node 24 应用，覆盖普通容器基线、K8s 1.29+ 原生 sidecar 与有界 drain fallback；SIGKILL/宽限期到期、掉电与持续负载仍未验证。sidecar Docker 镜像本轮未重建/部署到集群；§25 在 Ubuntu Docker 上以挂载的 Linux release 二进制与真实 OpenClaw 镜像验证。
+- S3 k3s 验证（§26）只覆盖合成单库写入器、单个 MinIO 副本与内存/emptyDir 布局；未覆盖真实 OpenClaw/多 agent 多库、托管 S3（TLS、ETag 引号、限流）、链阈值触发的快照续期与 GC 删除、断电/SIGKILL 与并发接管竞争；S3 写入稳定后的内存/CPU 侧车限额仍是按代码缓冲上界推导的起跑值（见 `sidecar/README.zh-CN.md`「不同写负载下的 limit 推荐值」）。
 - 所有绝对吞吐数字都依赖本主机/磁盘，不能直接当作生产存储的容量规划数据。

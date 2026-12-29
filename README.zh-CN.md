@@ -48,7 +48,8 @@ sqlite-netvfs/
 │  ├─ data-guarantees.md           # 已验证与未验证的数据保证
 │  ├─ nfs-lab.md                   # 用 Docker 复现 NFSv4.2 测试端点
 │  ├─ s3-object-store.md           # 可选 S3 对象存储后端（设计、实现说明与 k3s MinIO 验证实验）
-│  └─ zh-CN/                       # 以上文档的中文版（含 sqlite-netvfs-adoption-validation-v2.md）
+│  ├─ roadmap.md                   # 后续规划（含 GlideFS 式扁平化优化 S3 增量碎片化）
+│  └─ zh-CN/                       # 以上文档的中文版（含 sqlite-netvfs-adoption-validation-v2.md 与 roadmap.md）
 └─ examples/
    ├─ python_open.py
    ├─ k8s/                         # 通用 PVC 清单（RWO、RWX NFS、本地热库）

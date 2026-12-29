@@ -42,7 +42,10 @@ gate_code() {
 }
 
 wait_gate() {
-  local want="$1" timeout="${2:-60}" code="" deadline=$((SECONDS + timeout))
+  local want="$1"
+  local timeout="${2:-60}"
+  local code=""
+  local deadline=$((SECONDS + timeout))
   while (( SECONDS < deadline )); do
     code="$(gate_code)"
     if [ "$code" = "$want" ]; then

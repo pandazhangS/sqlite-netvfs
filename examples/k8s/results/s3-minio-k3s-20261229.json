@@ -1,0 +1,301 @@
+{
+  "generatedAt": "2026-12-29T01:10:00Z",
+  "feature": "Optional S3 / S3-compatible durable backend behind the non-default s3 Cargo feature (commit 8ad25fb): capability probe, auto-seed, WAL capture, state.json CAS, lease renewal, outage gate 503 and recovery, fresh-Pod restore with integrity_check",
+  "source": {
+    "commit": "8ad25fbc4061296c929ab9a689c08027ec5ba1b3",
+    "integrationFixes": [
+      "examples/k8s/s3-minio-k3s.yaml: added wait-bucket init container (minio/mc) so s3-lab starts only after MinIO and the bucket are reachable",
+      "scripts/s3-k3s-check.sh: split wait_gate local declarations so the script runs under set -u"
+    ],
+    "sidecarImage": {
+      "tag": "netvfs-sidecar:s3",
+      "id": "sha256:02506943015c8534de6aa687a923b197fd6f6d5ccb56c4323d86205d23e3185c",
+      "builtAt": "2026-12-29T00:29:47Z",
+      "binaryPath": "/usr/local/bin/netvfs-sidecar",
+      "binarySha256": "b0eb09e0d6f3d8a42e6f645ee4ec65e404614469287c3ad9309b21dafd0c4c2e",
+      "binaryBytes": 11213872,
+      "version": "netvfs-sidecar 0.1.0",
+      "build": "docker build -t netvfs-sidecar:s3 sidecar (Dockerfile rust:1.98-slim-bookworm, cargo build --release --locked --features s3)"
+    },
+    "images": {
+      "python:3.12-alpine": "sha256:3ed2b2d6f92e4b4fce1ae0ea0e6759f05799626387ec288962e947565ab7d3dc",
+      "minio/minio:latest": "sha256:1dce27c494a16bae114774f1cec295493f3613142713130c2d22dd5696be6ad3 (RELEASE.2024-12-18T13-15-44Z)",
+      "minio/mc:latest": "sha256:a7fe349ef4bd8521fb8497f55c6042871b2ae640607cf99d9bede5e9bdf11727"
+    }
+  },
+  "environment": {
+    "k3sVersion": "v1.30.5+k3s1",
+    "nodes": {
+      "control-plane": "extvdiadmin-vmware-virtual-platform 10.254.254.105 Ubuntu 24.04.2 (lab scheduled here)",
+      "worker": "k3s-103 10.254.254.103 CentOS Stream 9 (not used by this lab)"
+    },
+    "dockerVersion": "29.6.1",
+    "namespace": "netvfs-s3-lab",
+    "scheduledNode": "extvdiadmin-vmware-virtual-platform",
+    "minioPodIP": "10.42.0.145",
+    "s3Url": "s3://netvfs-s3-lab/verify-1798504682-215968",
+    "topology": "single-replica MinIO on local-path PVC (1Gi), ClusterIP service only; one s3-lab Pod with Python SQLite writer + sidecar; /hot and /cache emptyDir; restore verification in a separate Pod sharing the same namespace",
+    "sidecarArgs": [
+      "run",
+      "--s3-url", "s3://netvfs-s3-lab/verify-1798504682-215968",
+      "--s3-endpoint", "http://minio:9000",
+      "--s3-region", "us-east-1",
+      "--s3-force-path-style",
+      "--s3-connect-timeout-ms", "1000",
+      "--s3-request-timeout-ms", "4000",
+      "--s3-max-retries", "2",
+      "--s3-cache-dir", "/cache",
+      "--wal-path", "/hot/app.db-wal",
+      "--local-db", "/hot/app.db",
+      "--control", "tcp:127.0.0.1:9100",
+      "--gate-listen", ":9464",
+      "--flush-interval-ms", "1000",
+      "--sync-stall-timeout-ms", "8000",
+      "--ttl-ms", "30000"
+    ],
+    "writer": "Python sqlite3 WAL + synchronous=NORMAL, wal_autocheckpoint=0, INSERT one ~800-byte row every 200 ms",
+    "policy": {
+      "max_delta_bytes": 1048576,
+      "max_delta_pages": 256,
+      "delta_flush_interval_ms": 1000,
+      "max_chain_patches": 64,
+      "max_chain_bytes": 67108864,
+      "snapshot_max_age_ms": 86400000,
+      "gc_grace_ms": 3600000,
+      "orphan_grace_ms": 86400000,
+      "gc_interval_ms": 60000,
+      "ttl_ms": 30000,
+      "local_storage_limit_bytes": 67108864
+    }
+  },
+  "attempts": {
+    "first_run": {
+      "s3Url": "s3://netvfs-s3-lab/verify-1798504297-187118",
+      "result": "failed",
+      "cause": "s3-lab started before the MinIO Pod was scheduled/ready; the sidecar capability probe failed with a connection error and the sidecar exited 2 (ERR_SIDECAR, fail closed)",
+      "fix": "added a wait-bucket init container (minio/mc) to s3-lab so the sidecar only starts after the bucket is reachable"
+    },
+    "second_run": {
+      "s3Url": "s3://netvfs-s3-lab/verify-1798504517-204766",
+      "result": "failed",
+      "cause": "scripts/s3-k3s-check.sh line 45: timeout: unbound variable under set -u (local declarations expanded the same line)",
+      "fix": "split wait_gate local declarations into separate local statements"
+    },
+    "final_run": {
+      "s3Url": "s3://netvfs-s3-lab/verify-1798504682-215968",
+      "result": "passed"
+    }
+  },
+  "verification": {
+    "initial": {
+      "flush": {
+        "ok": true,
+        "seq": 3,
+        "revision": 4,
+        "last": {
+          "apply_bytes": 20480,
+          "pages": 5,
+          "patch_bytes": 20536,
+          "pruned": 0,
+          "seq": 3,
+          "state_bytes": 1278
+        },
+        "counters": {
+          "captured_commits": 16,
+          "chain_resets": 1,
+          "pages_applied": 13,
+          "patches_written": 3,
+          "patch_journal_bytes": 53408,
+          "pruned_patches": 0,
+          "resyncs": 1,
+          "snapshot_apply_bytes": 53248,
+          "wal_frames": 25
+        }
+      },
+      "status": {
+        "backend": "s3",
+        "gate_open": true,
+        "pending_bytes": 4120,
+        "state": {
+          "base_seq": 0,
+          "db_size": 28672,
+          "page_size": 4096,
+          "patch_count": 3,
+          "patch_bytes": 53408,
+          "revision": 4,
+          "seq": 3
+        },
+        "upload": {
+          "patches_uploaded": 3,
+          "patch_bytes_uploaded": 53408,
+          "state_writes": 3,
+          "base_renewals": 0,
+          "failures": 0,
+          "retries": 0,
+          "queue_bytes": 0,
+          "in_flight": false
+        },
+        "lease": {
+          "generation": 1,
+          "renewals": 0,
+          "renew_failures": 0,
+          "fenced": null
+        },
+        "cache": {
+          "dir": "/cache",
+          "path": "/cache/main.db",
+          "size": 28672,
+          "valid": true,
+          "rebuilds": 1
+        },
+        "gc": {
+          "runs": 0,
+          "deleted_retired": 0,
+          "deleted_orphans": 0
+        }
+      }
+    },
+    "outage": {
+      "action": "kubectl scale deployment/minio --replicas=0, keep writing",
+      "readyHttp": 503,
+      "gate": {
+        "fenced": false,
+        "open": false,
+        "reason": "sync_stalled",
+        "pending_bytes": 69772,
+        "staged_bytes": 53336,
+        "inflight_bytes": 16436,
+        "unsynced_ms": 8777,
+        "db_size": 28672,
+        "seq": 3
+      }
+    },
+    "recovery": {
+      "action": "kubectl scale deployment/minio --replicas=1; wait rollout; wait_gate 200; ctl flush",
+      "readyHttp": 200,
+      "flush": {
+        "ok": true,
+        "seq": 8,
+        "revision": 9,
+        "last": {
+          "apply_bytes": 16384,
+          "pages": 4,
+          "patch_bytes": 16436,
+          "pruned": 0,
+          "seq": 8,
+          "state_bytes": 2595
+        },
+        "counters": {
+          "captured_commits": 109,
+          "chain_resets": 1,
+          "pages_applied": 50,
+          "patches_written": 8,
+          "patch_journal_bytes": 205288,
+          "pruned_patches": 0,
+          "resyncs": 1,
+          "snapshot_apply_bytes": 204800,
+          "wal_frames": 164
+        }
+      },
+      "status": {
+        "backend": "s3",
+        "gate_open": true,
+        "pending_bytes": 4136,
+        "upload": {
+          "patches_uploaded": 8,
+          "patch_bytes_uploaded": 205288,
+          "state_writes": 8,
+          "base_renewals": 0,
+          "failures": 3,
+          "retries": 3,
+          "queue_bytes": 0,
+          "in_flight": false
+        },
+        "lease": {
+          "generation": 1,
+          "renewals": 1,
+          "renew_failures": 1,
+          "fenced": null
+        },
+        "cache": {
+          "size": 122880,
+          "valid": true,
+          "rebuilds": 1
+        }
+      }
+    },
+    "finalFlushAndCrash": {
+      "rowsBeforeFinalFlush": 112,
+      "flush": {
+        "ok": true,
+        "seq": 9,
+        "revision": 10,
+        "last": {
+          "apply_bytes": 16384,
+          "pages": 4,
+          "patch_bytes": 16436,
+          "pruned": 0,
+          "seq": 9,
+          "state_bytes": 2859
+        },
+        "counters": {
+          "captured_commits": 112,
+          "chain_resets": 1,
+          "metadata_bytes": 16247,
+          "pages_applied": 54,
+          "patches_written": 9,
+          "patch_journal_bytes": 221724,
+          "pruned_patches": 0,
+          "recovered_bytes": 0,
+          "recovered_pages": 0,
+          "recovered_patches": 0,
+          "resync_pages": 0,
+          "resyncs": 1,
+          "snapshot_apply_bytes": 221184,
+          "wal_frames": 169
+        }
+      },
+      "crash": "kubectl delete pod s3-lab --grace-period=0 --force (ephemeral /hot and /cache lost)"
+    },
+    "restore": {
+      "podPhase": "Succeeded",
+      "result": {
+        "ok": true,
+        "backend": "s3",
+        "bytes": 126976,
+        "patches_applied": 11,
+        "integrity_check": "quick",
+        "removed_sidecars": [],
+        "target": "/restore/app.db",
+        "state": {
+          "db_size": 126976,
+          "lease_generation": 1,
+          "page_size": 4096,
+          "revision": 12,
+          "seq": 11,
+          "updated_at": "2026-12-29T00:38:28.524Z"
+        }
+      },
+      "verify": {
+        "rows": 115,
+        "expected_min": 112,
+        "integrity": "ok"
+      },
+      "scriptOutput": "S3 k3s verification PASSED"
+    }
+  },
+  "cleanup": {
+    "namespaceDeleted": true,
+    "persistentVolumeDeleted": true,
+    "note": "namespace netvfs-s3-lab deleted; local docker/containerd lab images and /tmp lab artifacts removed after the run"
+  },
+  "limitations": [
+    "Synthetic single-DB Python writer; not real OpenClaw Gateway or multi-agent 22-DB mode",
+    "In-cluster MinIO over HTTP with plaintext lab credentials in a disposable namespace; no TLS, managed S3 endpoint, or cross-region latency",
+    "No power-loss or SIGKILL injection during an active CAS; no concurrent writer or takeover race",
+    "Patch chain reached 11 patches (< max_chain_patches 64), so baseline renewal and GC deletion paths were not exercised in this run",
+    "Conditional-write capability probe fail-closed was observed for an unreachable endpoint; an endpoint that responds but lacks conditional writes was not exercised here",
+    "No sustained load or per-pod RSS/CPU measurement; limit recommendations in sidecar/README are derived from code bounds, not these runs",
+    "Lab ran on the Ubuntu control-plane node; k3s-103 worker was not used"
+  ]
+}

@@ -252,6 +252,26 @@ spec:
   restartPolicy: Never
   terminationGracePeriodSeconds: 15
   initContainers:
+    - name: wait-bucket
+      image: minio/mc:latest
+      imagePullPolicy: IfNotPresent
+      command:
+        - sh
+        - -c
+        - until mc ls lab/netvfs-s3-lab >/dev/null 2>&1; do sleep 1; done
+      env:
+        - name: ACCESS_KEY
+          valueFrom:
+            secretKeyRef:
+              name: s3-lab-creds
+              key: access-key
+        - name: SECRET_KEY
+          valueFrom:
+            secretKeyRef:
+              name: s3-lab-creds
+              key: secret-key
+        - name: MC_HOST_lab
+          value: "http://$(ACCESS_KEY):$(SECRET_KEY)@minio:9000"
     - name: init-db
       image: python:3.12-alpine
       command: ["python3", "/opt/lab/init_db.py"]
