@@ -4,7 +4,7 @@
 
 Our real-NFS measurements used an NFSv4.2 server and clients built from privileged containers on one Ubuntu host (no root on the host, no external NFS server). The containers share the host kernel; `nfs`/`nfsd` modules are loaded from the host `/lib/modules`, and each client container has its own network namespace, so two clients behave as two independent NFS clients.
 
-> Scope: this page reproduces the original single-host loopback lab. Cross-node k3s NFSv4.2/NFSv3 PVC validation (including real OpenClaw Gateway and Rust sidecar runs) is in [`validation-report.md`](validation-report.md) §12, §15–§16, and §22; deployment manifests are in [`pvc-guide.md`](pvc-guide.md) and [`incremental-sync-pod-integration.md`](incremental-sync-pod-integration.md).
+> Scope: this page reproduces the original single-host loopback lab. Cross-node k3s NFSv4.2/NFSv3 PVC validation (including real OpenClaw Gateway and Rust sidecar runs) is in [`validation-report.md`](validation-report.md) §12, [`validation-snapshot-apply.md`](validation-snapshot-apply.md) §15–§16, and [`validation-openclaw-sidecar.md`](validation-openclaw-sidecar.md) §22; deployment manifests are in [`pvc-guide.md`](pvc-guide.md) and [`incremental-sync-pod-integration.md`](incremental-sync-pod-integration.md).
 
 ## 1. Build the image
 

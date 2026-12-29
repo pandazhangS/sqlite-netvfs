@@ -4,7 +4,7 @@
 
 我们的真实 NFS 测量使用一台 Ubuntu 主机上的特权容器搭建 NFSv4.2 服务端与客户端（宿主机无 root、无外部 NFS 服务器）。容器共享宿主机内核，`nfs`/`nfsd` 模块来自宿主机 `/lib/modules`；每个客户端容器拥有独立网络命名空间，因此两个客户端表现为两个独立的 NFS 客户端。
 
-> 范围：本页复现最初的单主机回环实验环境。跨节点 k3s NFSv4.2/NFSv3 PVC 验证（含真实 OpenClaw Gateway 与 Rust sidecar）见 [`validation-report.md`](validation-report.md) §12、§15–§16 与 §22；部署清单见 [`pvc-guide.md`](pvc-guide.md) 与 [`incremental-sync-pod-integration.md`](incremental-sync-pod-integration.md)。
+> 范围：本页复现最初的单主机回环实验环境。跨节点 k3s NFSv4.2/NFSv3 PVC 验证（含真实 OpenClaw Gateway 与 Rust sidecar）见 [`validation-report.md`](validation-report.md) §12、[`validation-snapshot-apply.md`](validation-snapshot-apply.md) §15–§16 与 [`validation-openclaw-sidecar.md`](validation-openclaw-sidecar.md) §22；部署清单见 [`pvc-guide.md`](pvc-guide.md) 与 [`incremental-sync-pod-integration.md`](incremental-sync-pod-integration.md)。
 
 ## 1. 构建镜像
 

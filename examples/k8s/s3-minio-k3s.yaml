@@ -12,7 +12,7 @@
 #
 # Drive the full seed -> write -> flush -> outage -> recover -> crash ->
 # restore + integrity_check flow with scripts/s3-k3s-check.sh, or apply this
-# file manually and use the commands in docs/s3-object-store.md.
+# file manually and use the commands in docs/s3-k3s-lab.md.
 #
 # This is a disposable lab: credentials are plaintext by design, MinIO uses an
 # in-cluster HTTP endpoint, and the bucket is not exposed outside the cluster.

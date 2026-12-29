@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Cost-effective k3s S3 verification lab for docs/s3-object-store.md.
+# Cost-effective k3s S3 verification lab for docs/s3-k3s-lab.md.
 #
 # Requires: kubectl pointing at k3s, a sidecar image built with --features s3
 # (SIDECAR_IMAGE, default netvfs-sidecar:s3) already imported into the node's

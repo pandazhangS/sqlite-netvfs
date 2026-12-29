@@ -104,7 +104,7 @@ df -h /data /backup
    - **形态 B（推荐用于真实 OpenClaw 等普通 SQLite 应用）**：停止应用并 checkpoint；在 PVC 上创建 `durableDir`，用一致性快照 seed：
      `netvfs-sidecar seed --snapshot /hot/.../db --durable-dir /pvc/.../durable --page-size 4096`
      （`seed` 需要约 2× 库大小的临时空间，且源 `-wal` 非空会告警，所以先 checkpoint。）部署应用（只挂 `/hot`，绝不挂 PVC）与 sidecar（挂 `/pvc`，运行 `netvfs-sidecar run --durable-dir /pvc/.../durable --wal-path /hot/.../db-wal --control unix:/var/run/nv/sidecar.sock --ttl-ms 10000 --tick-interval-ms 20 --flush-interval-ms 100`）。启动应用前等待 `netvfs-sidecar ctl --control unix:/var/run/nv/sidecar.sock --expect-unfenced status` 成功；sidecar 必须在 SQLite checkpoint 或 unlink WAL 前运行。优先使用 K8s 1.29+ 原生 sidecar（在应用之后终止）；普通容器配置 `run --drain-timeout-ms=12000 --drain-quiet-ms=1000 --finish-timeout-ms=5000` 并用相同预算的 `preStop: ctl ... drain`，且 `terminationGracePeriodSeconds` 大于 drain + finish + 余量。`ctl stop` 会同步执行最终排空/flush 与租约释放；恢复顺序为停应用 → 确认 sidecar 已停或 `ctl stop` → `restore` → 启应用。多库应用（如 OpenClaw）使用多 agent 模式（`run --agents-root /hot/state/agents --durable-root /pvc/agent-durable`；默认同时管理全局 `state/openclaw.sqlite`，映射到 `<durable-root>/.state/openclaw.sqlite`，可用 `--state-db`/`--no-state-db` 调整）：启动时自动恢复本地缺失的 durable 库，并对新发现的本地库自动 seed，所以 `/hot` 与 durable 均为空的全新 Pod 无需预先 `seed`。单库 `run` 在本地库于启动时已存在时也会自动 bootstrap 空 durable（`--local-db` 可覆盖路径）；本地库在运行期才出现时请重启 sidecar 或改用多 agent 模式。
-   - **形态 A（嵌入式 TS 门面）**：用 `openOpenClawSnapshotApplyDatabaseSync` / `SnapshotApplyDatabase` 对空 `durableDir` 打开本地热库（bootstrap 写 `snapshot.db` 与 `state.json{seq:0}`），或用驱动 seed durable 后重开。所有数据库访问必须经单一属主门面；真实 OpenClaw 会由多个 worker 线程/子进程打开，应使用形态 B（嵌入式形态 A 失败见验证报告 §18.3）。
+   - **形态 A（嵌入式 TS 门面）**：用 `openOpenClawSnapshotApplyDatabaseSync` / `SnapshotApplyDatabase` 对空 `durableDir` 打开本地热库（bootstrap 写 `snapshot.db` 与 `state.json{seq:0}`），或用驱动 seed durable 后重开。所有数据库访问必须经单一属主门面；真实 OpenClaw 会由多个 worker 线程/子进程打开，应使用形态 B（嵌入式形态 A 失败见[`validation-openclaw-sidecar.md`](validation-openclaw-sidecar.md) §18.3）。
    - 部署 `replicas: 1` + `strategy: Recreate`，每个 `durableDir` 单租约属主。首次发布后校验 `state.json.seq` 推进、`patches/` 只留最新 patch、`snapshot.db` 的 `PRAGMA integrity_check` 返回 `ok`。
 7. **校验目标**：
    ```sql
@@ -146,7 +146,7 @@ df -h /data /backup
 2. 用阶段 0/2 的备份恢复到原位置：临时文件 + `fsync` + 原子 `rename` + 目录 `fsync`；恢复单文件快照时删除残留旁文件。
    - **仅配置切换**：回退 PRAGMA/配置/扩展加载并重启。
    - **存储迁移**：如需保留切换后写入新库的数据，先恢复这部分；否则接受迁移窗口内的数据丢失。
-   - **增量发布回滚**：停止应用，再停止发布者（形态 B 用 `ctl stop`，同步完成排空/flush 与租约释放；形态 A 用 `close()`），避免发布仍在进行。重放 pending patch 并恢复/校验 `snapshot.db`（形态 B 用 `netvfs-sidecar restore --durable-dir /pvc/.../durable --target /hot/.../db`，然后 `PRAGMA integrity_check`）。`snapshot.db` 本身就是普通 SQLite 文件：停止写者并重放 pending patch 后可直接作为回滚/旧形态数据库。删除残留 `-wal`/`-shm`；若回退到 NFS 上直连 live SQLite，改为 `journal_mode=DELETE` 并删除陈旧 `-shm`（见验证报告 §18.2）。尚未发布到 durable 的写入会丢失（flush 窗口）。
+   - **增量发布回滚**：停止应用，再停止发布者（形态 B 用 `ctl stop`，同步完成排空/flush 与租约释放；形态 A 用 `close()`），避免发布仍在进行。重放 pending patch 并恢复/校验 `snapshot.db`（形态 B 用 `netvfs-sidecar restore --durable-dir /pvc/.../durable --target /hot/.../db`，然后 `PRAGMA integrity_check`）。`snapshot.db` 本身就是普通 SQLite 文件：停止写者并重放 pending patch 后可直接作为回滚/旧形态数据库。删除残留 `-wal`/`-shm`；若回退到 NFS 上直连 live SQLite，改为 `journal_mode=DELETE` 并删除陈旧 `-shm`（见[`validation-openclaw-sidecar.md`](validation-openclaw-sidecar.md) §18.2）。尚未发布到 durable 的写入会丢失（flush 窗口）。
 3. 启动旧配置，执行 `PRAGMA integrity_check`、行数/聚合对比、业务冒烟测试。
 4. 记录实际观测到的 RPO/RTO 与回滚原因。
 

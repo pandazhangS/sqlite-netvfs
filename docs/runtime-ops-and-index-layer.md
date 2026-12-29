@@ -1,8 +1,8 @@
 # 冷启动、历史会话读取热点与运行时 ops 统计 / 索引层设计
 
-本文对应 2026-12-23 跨节点 k3s NFS 验证（`docs/zh-CN/validation-report.md` §15，原始数据 `drivers/ts-sqlite/bench/results/openclaw-deltastream-k3s-crossnode-nfs.json`）。目标是把“重启/升级后冷启动慢”和“读历史会话慢”拆到可定位的底层瓶颈，并给出运行时 ops 统计表与索引层改造方案。
+本文对应 2026-12-23 跨节点 k3s NFS 验证（`docs/zh-CN/validation-snapshot-apply.md` §15，原始数据 `drivers/ts-sqlite/bench/results/openclaw-deltastream-k3s-crossnode-nfs.json`）。目标是把“重启/升级后冷启动慢”和“读历史会话慢”拆到可定位的底层瓶颈，并给出运行时 ops 统计表与索引层改造方案。
 
-> 状态（v0.2.5，2026-12-24）：本文是 2026-12-23 的验证与设计记录。此后 `SnapshotApply` 的 WAL 捕获与 patch 发布迁到发布 worker 线程，租约续期迁到 `LeaseHeartbeat` worker，`netvfs.so` 的 P0 页校验/故障注入/直方图落地，并新增原生 Rust 发布 sidecar（`sidecar/`，形态 B）及真实 OpenClaw k3s e2e（验证报告 §19–§22）。`shardvfs`/按需页读和形态 A 的进程级 handle broker 仍未实现；§4 与 §6 记录后续变化。
+> 状态（v0.2.5，2026-12-24）：本文是 2026-12-23 的验证与设计记录。此后 `SnapshotApply` 的 WAL 捕获与 patch 发布迁到发布 worker 线程，租约续期迁到 `LeaseHeartbeat` worker，`netvfs.so` 的 P0 页校验/故障注入/直方图落地，并新增原生 Rust 发布 sidecar（`sidecar/`，形态 B）及真实 OpenClaw k3s e2e（[`validation-openclaw-sidecar.md`](zh-CN/validation-openclaw-sidecar.md) §19–§22）。`shardvfs`/按需页读和形态 A 的进程级 handle broker 仍未实现；§4 与 §6 记录后续变化。
 
 ## 1. 热点分解
 
@@ -169,30 +169,30 @@ FROM query_plan_stats ORDER BY total_ms DESC LIMIT 20;
 ## 4. 落地优先级
 
 1. **已完成**：`GroupCommitDatabase.read()` 绕过写组提交窗口/写事务，历史读取 p50 降至 0.06–0.11 ms；跨节点 NFS golden 验证与原始 SQLite 操作基线入库。
-2. **已完成**：`snapshot_apply` 路径——增量页直接应用到 PVC 上物化的 `snapshot.db`，用幂等 patch-ahead 日志做崩溃恢复，无 compaction/merge；48 轮持久写入 7.33 MB、最终 3 文件、冷启动内部 28.48 ms，崩溃恢复 1 patch/22 页后数据完整（验证报告 §15.1）。
-3. **已完成**：`SnapshotApplyDatabase` / `openSnapshotApplyDatabase()` 可复用策略（`src/deltastream/snapshot-apply.ts`）+ `runtime_ops` / `runtime_op_spans` / `cold_start_phases` / `query_plan_stats` 采集、聚合与慢根因追溯（`src/deltastream/runtime-ops.ts`；`runtimeOpsSummary()` / `runtimeOpsRootCause()`；close 时可导出 JSON）。OpenClaw 形态端到端在跨节点 NFS 上验证（验证报告 §15.2，见 §6）。
+2. **已完成**：`snapshot_apply` 路径——增量页直接应用到 PVC 上物化的 `snapshot.db`，用幂等 patch-ahead 日志做崩溃恢复，无 compaction/merge；48 轮持久写入 7.33 MB、最终 3 文件、冷启动内部 28.48 ms，崩溃恢复 1 patch/22 页后数据完整（[`validation-snapshot-apply.md`](zh-CN/validation-snapshot-apply.md) §15.1）。
+3. **已完成**：`SnapshotApplyDatabase` / `openSnapshotApplyDatabase()` 可复用策略（`src/deltastream/snapshot-apply.ts`）+ `runtime_ops` / `runtime_op_spans` / `cold_start_phases` / `query_plan_stats` 采集、聚合与慢根因追溯（`src/deltastream/runtime-ops.ts`；`runtimeOpsSummary()` / `runtimeOpsRootCause()`；close 时可导出 JSON）。OpenClaw 形态端到端在跨节点 NFS 上验证（[`validation-snapshot-apply.md`](zh-CN/validation-snapshot-apply.md) §15.2，见 §6）。
 4. **P1（部分完成）**：`query_plan_stats` 已记录并按 SQL 去重；仍需为 `sessions(updated_at DESC)` / 消息查询补覆盖或部分覆盖索引，减少 `temp_sort` 与 `sql_table_lookup`；追加式 manifest/index 日志待做（本策略无 manifest，DeltaStream 路径适用）。
-5. **P1（部分完成）**：租约续期已由独立 `LeaseHeartbeat` worker 执行（验证报告 §19.2）；`page_access_samples` 与 C VFS 计数器归因尚未接入；compaction 阈值只适用于 DeltaStream（SnapshotApply 无 compaction）。
+5. **P1（部分完成）**：租约续期已由独立 `LeaseHeartbeat` worker 执行（[`validation-openclaw-sidecar.md`](zh-CN/validation-openclaw-sidecar.md) §19.2）；`page_access_samples` 与 C VFS 计数器归因尚未接入；compaction 阈值只适用于 DeltaStream（SnapshotApply 无 compaction）。
 6. **P2**：C `shardvfs` 按需页读 + 页索引 + 热分片预取 + 延迟校验，把冷启动从“全库恢复”变为“索引 + 热点页”；在大库与多库（OpenClaw state + agents）上复测。
-7. **已完成（v0.2.2–v0.2.5，后续落地）**：`netvfs.so` P0 页校验、5 类故障注入、9 类 op 直方图与热路径优化（验证报告 §20.1、§21.1）；`SnapshotApply` 同步/异步门面的 WAL 捕获与 patch 发布迁到 `PublisherWorkerHost` worker 线程（§20.2）；同步门面 `SnapshotApplySyncDatabase` 与 worker/守卫路径的性能优化（§21.2）；原生 Rust 发布 sidecar（`sidecar/`，形态 B）及真实 OpenClaw 2026.10.9 k3s e2e、v0.2.5 发布二进制复跑（§22.2–§22.3）。
+7. **已完成（v0.2.2–v0.2.5，后续落地）**：`netvfs.so` P0 页校验、5 类故障注入、9 类 op 直方图与热路径优化（[`validation-openclaw-sidecar.md`](zh-CN/validation-openclaw-sidecar.md) §20.1、§21.1）；`SnapshotApply` 同步/异步门面的 WAL 捕获与 patch 发布迁到 `PublisherWorkerHost` worker 线程（§20.2）；同步门面 `SnapshotApplySyncDatabase` 与 worker/守卫路径的性能优化（§21.2）；原生 Rust 发布 sidecar（`sidecar/`，形态 B）及真实 OpenClaw 2026.10.9 k3s e2e、v0.2.5 发布二进制复跑（§22.2–§22.3）。
 
 ## 5. 本次验证数据摘要
 
 - 跨节点 NFS：NFSv4.2 server 在 `10.254.254.105`，Pod 固定在 `10.254.254.103` 的 `k3s-103`，`/pvc` 为 NFS，`/hot` 为 `emptyDir`。
 - Golden（48 轮，10 MiB 本地预算，compact 16，delta flush 100 ms）：工作负载持久写入 10.58 MB（快照 309.51 MB），写放大 8.50×（快照 248.8×），写阶段均值 8.14 ms，历史读取 p50 0.058/0.096 ms，冷启动内部 80.14 ms（restore 读 7.61 MB），进程总耗时 259.72 ms。
 - 原始 SQLite NFS：OpenClaw turn 事务 p50 1.786 ms（DELETE+FULL）/1.047 ms（PERSIST+FULL+EXCLUSIVE），本地 WAL 0.038 ms；PERSIST+FULL 读历史 0.331/0.373 ms，DELETE+FULL 0.050/0.103 ms。
-- 完整表格与原始 JSON 见 `docs/zh-CN/validation-report.md` §15 和 `drivers/ts-sqlite/bench/results/openclaw-deltastream-k3s-crossnode-nfs.json`。
+- 完整表格与原始 JSON 见 `docs/zh-CN/validation-snapshot-apply.md` §15 和 `drivers/ts-sqlite/bench/results/openclaw-deltastream-k3s-crossnode-nfs.json`。
 
 ## 6. 运行时 ops 表驱动的实测结果（SnapshotApplyDatabase + OpenClaw 形态端到端）
 
-数据来自 2026-12-23 跨节点 k3s NFS 运行（验证报告 §15.2；原始 JSON `drivers/ts-sqlite/bench/results/openclaw-deltastream-k3s-crossnode-nfs.json` 及同目录 `openclaw-snapshot-apply-driver-*-runtime-ops.json`）。`SnapshotApplyDatabase` 自动开启 runtime ops（`runtimeOps: false` 可关闭），并把 `cold_start_phases` 与 `query_plan_stats` 一并写入容器本地统计库。
+数据来自 2026-12-23 跨节点 k3s NFS 运行（[`validation-snapshot-apply.md`](zh-CN/validation-snapshot-apply.md) §15.2；原始 JSON `drivers/ts-sqlite/bench/results/openclaw-deltastream-k3s-crossnode-nfs.json` 及同目录 `openclaw-snapshot-apply-driver-*-runtime-ops.json`）。`SnapshotApplyDatabase` 自动开启 runtime ops（`runtimeOps: false` 可关闭），并把 `cold_start_phases` 与 `query_plan_stats` 一并写入容器本地统计库。
 
 - 冷启动（含 lease/policy）主瓶颈：`metadata_rpc` 54.0%（其中 `lease_acquire` 27.74 ms）、`nfs_read` 34.3%（`local_copy` 21.86 ms 拷贝 6.98 MB）、`verify_cpu` 9.6%（`quick_check` 6.14 ms）、`local_io` 2.0%；崩溃变体因该次租约仅 6.36 ms，`nfs_read` 升至 72.8%，并额外重放 1 个 pending patch（10 页 / 40,960 B，9.86 ms）。结论：先压缩 lease 的 NFS 元数据往返，再对快照拷贝做按需页读取。
 - 历史查询根因：`query_recent_sessions` p50 0.072 ms，计划为 `SCAN sessions USING COVERING INDEX idx_sessions_agent_updated` + `USE TEMP B-TREE FOR ORDER BY` → `temp_sort`；`query_session_last50` p50 0.119 ms，计划为 `SEARCH messages USING INDEX idx_messages_session_ts (session_id=?)`，content 回表 → `sql_table_lookup`。冷启动后前 5 次查询仍为 0.12/0.11 ms，说明热库路径已不再是瓶颈。
 - 写路径：`turn_write` p95 6.728 ms（`local_fsync` 100%）；`patch_apply` 52 次，avg 13.745 ms / p95 25.313 ms，`nfs_write` 69.4% + `metadata_rpc` 24.8% + `local_io` 5.8%；无 compaction 行。
-- 同步门面（OpenClaw `DatabaseSync` 调用形态，`SnapshotApplySyncDatabase` / `openOpenClawSnapshotApplyDatabaseSync`，2026-12-23 跨节点 k3s 运行，验证报告 §15.3，原始 JSON `bench/results/openclaw-snapshot-apply-sync-k3s-crossnode-nfs.json`）：`prepare().run/get/all/iterate` 与 `exec()` 自动记录 op 并按 SQL 语义归类，读 SQL 首次执行时采集 `EXPLAIN QUERY PLAN`。state 库结果：`cold_start` 27.21 ms（`nfs_read` 60.5% / `metadata_rpc` 18.9% / `verify_cpu` 18.8%）；`patch_apply` 4 次 avg 6.07 ms（`nfs_write` 50.7% / `local_io` 34.1% / `metadata_rpc` 15.1%）；`insert_message` avg 0.030 ms、`update_session` 0.017 ms、`commit` 0.089 ms（均 `local_io` 100%）；`query_recent_sessions` warm p50 0.024 ms（`sql_table_lookup` 86% + `temp_sort` 14%，`SCAN sessions USING INDEX idx_sessions_updated` 回表）；`query_session_last50` warm p50 0.035 ms（`sql_table_lookup` 100%）；`count_sessions` / `count_messages` 走覆盖索引（`sql_index_lookup`）。删除候选查询同样命中 `query_recent_sessions` 分类，计数为 115 而非 100。
+- 同步门面（OpenClaw `DatabaseSync` 调用形态，`SnapshotApplySyncDatabase` / `openOpenClawSnapshotApplyDatabaseSync`，2026-12-23 跨节点 k3s 运行，[`validation-snapshot-apply.md`](zh-CN/validation-snapshot-apply.md) §15.3，原始 JSON `bench/results/openclaw-snapshot-apply-sync-k3s-crossnode-nfs.json`）：`prepare().run/get/all/iterate` 与 `exec()` 自动记录 op 并按 SQL 语义归类，读 SQL 首次执行时采集 `EXPLAIN QUERY PLAN`。state 库结果：`cold_start` 27.21 ms（`nfs_read` 60.5% / `metadata_rpc` 18.9% / `verify_cpu` 18.8%）；`patch_apply` 4 次 avg 6.07 ms（`nfs_write` 50.7% / `local_io` 34.1% / `metadata_rpc` 15.1%）；`insert_message` avg 0.030 ms、`update_session` 0.017 ms、`commit` 0.089 ms（均 `local_io` 100%）；`query_recent_sessions` warm p50 0.024 ms（`sql_table_lookup` 86% + `temp_sort` 14%，`SCAN sessions USING INDEX idx_sessions_updated` 回表）；`query_session_last50` warm p50 0.035 ms（`sql_table_lookup` 100%）；`count_sessions` / `count_messages` 走覆盖索引（`sql_index_lookup`）。删除候选查询同样命中 `query_recent_sessions` 分类，计数为 115 而非 100。
 - 局限：`page_access_samples` 尚未采样；`rows_scanned` 未采集；`quick_check` 与 integrity_check 的读放大只记在阶段耗时，尚未按页归因；`runtime_op_spans` 的瓶颈分类来自 SQL 计划与操作分段，尚未接 C VFS 计数器。两个 SnapshotApply 门面的 `patch_apply` 已由发布 worker 线程执行；`DeltaStreamDatabase` 的 delta 上传仍在主线程，主线程被同步代码长时间阻塞时需显式 `flush()` 调度。
-- 形态 B Rust sidecar（`sidecar/`）未接入 `runtime_ops` 表，也不产生 `query_plan_stats`；其指标通过 `ctl status`、日志与 JSON 计数器暴露（验证报告 §22）。真实 OpenClaw 形态 B e2e 与 v0.2.5 复跑不属于本节的 runtime-ops 归因数据。
+- 形态 B Rust sidecar（`sidecar/`）未接入 `runtime_ops` 表，也不产生 `query_plan_stats`；其指标通过 `ctl status`、日志与 JSON 计数器暴露（[`validation-openclaw-sidecar.md`](zh-CN/validation-openclaw-sidecar.md) §22）。真实 OpenClaw 形态 B e2e 与 v0.2.5 复跑不属于本节的 runtime-ops 归因数据。
 
 ## 7. 轻量可选 SQLite metrics（v2.1）
 

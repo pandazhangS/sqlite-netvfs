@@ -10,7 +10,7 @@
 > - 运维路径：`openclaw doctor --fix`（离线迁移且先备份）、`openclaw doctor --full-integrity-check`、`openclaw doctor --session-sqlite`；busy_timeout 可用 `OPENCLAW_SQLITE_BUSY_TIMEOUT_MS` 控制。
 > - `OPENCLAW_SQLITE_JOURNAL_MODE` 只是 issue #177287 的提案（截至上述日期 main 未见实现）。
 >
-> 本项目的基础 SQLite/NFS 数据来自真实 NFSv4.2 回环、k3s NFS PVC 与延迟注入压测；OpenClaw 形态的吞吐数字为驱动层负载模拟。真实 OpenClaw 二进制端到端（OpenClaw `2026.10.9 (8b18b55)`，本地 XFS 与 k3s NFSv4.2 PVC）：Gateway WebSocket `health`/`sessions.list`/`chat.history`、冷重启持久化、`openclaw doctor`（3 个 advisory warning / 0 error）与 `--session-sqlite inspect`（421 MB agent 库 `integrityCheck=ok`）均已通过，证据见 `results/openclaw-real-gateway-k3s-20261224.json` 与 `../../docs/zh-CN/validation-report.md` §18。真实 Gateway 通过 netvfs SnapshotApply shim 的多句柄接入仍失败（§18.3）。
+> 本项目的基础 SQLite/NFS 数据来自真实 NFSv4.2 回环、k3s NFS PVC 与延迟注入压测；OpenClaw 形态的吞吐数字为驱动层负载模拟。真实 OpenClaw 二进制端到端（OpenClaw `2026.10.9 (8b18b55)`，本地 XFS 与 k3s NFSv4.2 PVC）：Gateway WebSocket `health`/`sessions.list`/`chat.history`、冷重启持久化、`openclaw doctor`（3 个 advisory warning / 0 error）与 `--session-sqlite inspect`（421 MB agent 库 `integrityCheck=ok`）均已通过，证据见 `results/openclaw-real-gateway-k3s-20261224.json` 与 `../../docs/zh-CN/validation-openclaw-sidecar.md` §18。真实 Gateway 通过 netvfs SnapshotApply shim 的多句柄接入仍失败（§18.3）。
 
 ---
 
@@ -42,8 +42,8 @@
 NFSv3 / NAS 补充（2026-12-23）：
 
 - NFSv3 PVC（`vers=3,local_lock=none`）已验证 SnapshotApply 可用：OpenClaw 形态 597.7 turns/s（同环境 v3 原版 28.8 的 20.8×），状态库冷恢复 28.50 ms，48 轮零 compaction、总写入 12.61 MB（约为全量快照 315.41 MB 的 1/25），冷恢复 40 ms 级（delta golden 509 ms）。只有 v3 时可用，但吞吐约为同环境 v4.2 的 63%；生产 NAS 支持 v4.2 时优先 v4.2。
-- 在生产 NAS 上用 v3 时，挂载显式写 `local_lock=none` 并确认网关 `nlockmgr` 可达；用两个不同节点的 Pod 检查 `BEGIN IMMEDIATE` 竞争必须得到 `database is locked`，否则禁止多客户端直连 SQLite。不要用 `nolock` / `local_lock=all`。详见 `../../docs/zh-CN/validation-report.md` §16.3。
-- 驱动可选 `metrics` 开关用于观测冷启动/查询/写/提交（默认关闭，约 0.2–1.1 us/语句）；在 SnapshotApply 工厂传 `metrics: true` 或 `{ recentLimit: 64 }`，`db.metricsSnapshot()` 采样读取。见 `../../docs/zh-CN/validation-report.md` §17。
+- 在生产 NAS 上用 v3 时，挂载显式写 `local_lock=none` 并确认网关 `nlockmgr` 可达；用两个不同节点的 Pod 检查 `BEGIN IMMEDIATE` 竞争必须得到 `database is locked`，否则禁止多客户端直连 SQLite。不要用 `nolock` / `local_lock=all`。详见 `../../docs/zh-CN/validation-snapshot-apply.md` §16.3。
+- 驱动可选 `metrics` 开关用于观测冷启动/查询/写/提交（默认关闭，约 0.2–1.1 us/语句）；在 SnapshotApply 工厂传 `metrics: true` 或 `{ recentLimit: 64 }`，`db.metricsSnapshot()` 采样读取。见 `../../docs/zh-CN/validation-snapshot-apply.md` §17。
 
 ---
 
@@ -120,7 +120,7 @@ OpenClaw 使用 Node.js 内置 `node:sqlite`（`DatabaseSync` 同步接口）。
 
 1. **同步 drop-in 门面**：`openOpenClawDatabaseSync(path, opts)` 返回与 `DatabaseSync` 同形接口的对象（`prepare/exec/function/aggregate/location/isOpen/...`），按 OpenClaw 策略自动设置 `local → WAL+NORMAL`、`network → DELETE/PERSIST + FULL`；传 `netvfs` 选项时通过 `file:...?vfs=netvfs` 内联加载 `netvfs.so`，可在同进程获得计数器与可选扩展 `group=1`。
 2. **驱动层组提交**：`openOpenClawGroupCommitDatabase(path, opts)` 暴露 `write(tx => ...)` / `transaction(tx => ...)` / `read(tx => ...)`。同一进程内并发提交的操作在 `windowMs`（默认 2 ms）窗口内合并为**一个 SQLite 事务、一次 COMMIT**；每个回调有独立 `SAVEPOINT`，单个回调失败只回滚自己，其余仍一起提交。回调必须同步。
-3. **同步 SnapshotApply 门面（推荐用于本地存储受限 + 冷启动慢）**：`openOpenClawSnapshotApplyDatabaseSync(localPath, durableDir, opts)` 直接替换 `new DatabaseSync(hotPath)` 的调用形态，无需改调用点。本地热库用 `WAL+NORMAL`，后台定时器把已提交 WAL 帧编码成 patch 写入 durable 目录（先 fsync patch，再按页 `pwrite` 到物化的 `snapshot.db`，最后原子推进 `state.json`）；冷启动从单文件 `snapshot.db` 恢复并幂等重放未应用 patch，无 shard 重组/compaction。同一跨节点 k3s NFSv4.2 负载实测（800 会话 × 20 消息、120 turn、100 次历史读取、15 次删除）：948.1 turns/s（p50 0.133 ms，原版同步基线 68.4 的 13.9×），2.01 MB state 快照冷恢复 23.25 ms，5 个 `snapshot.db` `integrity_check=ok` 且 725 会话 / 14,590 消息精确匹配，compaction 0；门面自带 `runtime_ops` 表，可直接追溯冷启动/历史查询/patch 应用瓶颈。注意主线程定时器每次应用 patch 约 6 ms，适合在 turn 之间让出事件循环的 OpenClaw 调用；需要完全零阻塞需改 worker thread/sidecar。详见 `../docs/zh-CN/validation-report.md` §15.3。
+3. **同步 SnapshotApply 门面（推荐用于本地存储受限 + 冷启动慢）**：`openOpenClawSnapshotApplyDatabaseSync(localPath, durableDir, opts)` 直接替换 `new DatabaseSync(hotPath)` 的调用形态，无需改调用点。本地热库用 `WAL+NORMAL`，后台定时器把已提交 WAL 帧编码成 patch 写入 durable 目录（先 fsync patch，再按页 `pwrite` 到物化的 `snapshot.db`，最后原子推进 `state.json`）；冷启动从单文件 `snapshot.db` 恢复并幂等重放未应用 patch，无 shard 重组/compaction。同一跨节点 k3s NFSv4.2 负载实测（800 会话 × 20 消息、120 turn、100 次历史读取、15 次删除）：948.1 turns/s（p50 0.133 ms，原版同步基线 68.4 的 13.9×），2.01 MB state 快照冷恢复 23.25 ms，5 个 `snapshot.db` `integrity_check=ok` 且 725 会话 / 14,590 消息精确匹配，compaction 0；门面自带 `runtime_ops` 表，可直接追溯冷启动/历史查询/patch 应用瓶颈。注意主线程定时器每次应用 patch 约 6 ms，适合在 turn 之间让出事件循环的 OpenClaw 调用；需要完全零阻塞需改 worker thread/sidecar。详见 `../docs/zh-CN/validation-snapshot-apply.md` §15.3。
 
 真实 NFSv4.2 回环实测（Node 24.14.0、SQLite 3.51.2、8 个并发 async 写者、每批 8 个操作、`windowMs=2`；`bench/results/nfs-v42.json`）：
 
@@ -259,7 +259,7 @@ OpenClaw 使用 Node.js 内置 `node:sqlite`（`DatabaseSync` 同步接口）。
 
 - `openclaw doctor --json` 在本地与 NFS 上均为 `checksRun=36`、3 个 advisory warning（仅 loopback 绑定、`openclaw.json` 含明文字段、Control UI 资产过期）、0 error。
 - `openclaw doctor --session-sqlite inspect --session-sqlite-all-agents --json`：`integrityCheck=ok`、`dbSizeBytes=421224448`、`sqliteEntries=1`、`issues=[]`，`sessionId` 一致（events=2）。
-- 脱敏证据归档：`results/openclaw-real-gateway-k3s-20261224.json`；完整实验记录见 `../../docs/zh-CN/validation-report.md` §18。真实 Gateway 接入 netvfs SnapshotApply shim 的多句柄并发打开仍失败（`disk I/O error`），不计入已验证路径。
+- 脱敏证据归档：`results/openclaw-real-gateway-k3s-20261224.json`；完整实验记录见 `../../docs/zh-CN/validation-openclaw-sidecar.md` §18。真实 Gateway 接入 netvfs SnapshotApply shim 的多句柄并发打开仍失败（`disk I/O error`），不计入已验证路径。
 
 ---
 
@@ -269,5 +269,5 @@ OpenClaw 使用 Node.js 内置 `node:sqlite`（`DatabaseSync` 同步接口）。
 - **durable 映射**：`agents/<id>/agent/openclaw-agent.sqlite` → `<durable>/<id>`；其它嵌套库（如 `agents/helper/agent/codex-home/state_5.sqlite`）→ `<durable>/.dbs/<relative-path>`；全局 `state/openclaw.sqlite` → `<durable>/.state/openclaw.sqlite`。`--agents-root` 名为 `agents` 时自动管理 `DIR/../state/openclaw.sqlite`，可用 `--state-db PATH` 覆盖或 `--no-state-db` 关闭；`openclaw.json` 等配置文件不在同步范围内。
 - **同步门禁**：`--gate-listen=0.0.0.0:19090` 提供 `/ready`（门禁开启 200 / 关闭 503）与 `/live`（始终 200）。每库 `pending = max(未读 WAL 字节, 最近捕获提示) + staged 估算`；`pending>0` 持续超过 `--sync-stall-timeout-ms`（默认 30000）或 `fenced`/`stopping` 时关闭。真实 OpenClaw `PASSIVE`/`RESTART` checkpoint 留下的 stale WAL 尾帧按帧 salt 忽略，不计为 pending。主容器 readiness 指向 sidecar `/ready`，sidecar readiness/liveness 用 `/live`（不要用会取锁的 `status`）。
 - **验证结果（k3s，2026-12-25）**：五场景全部通过——库未创建与无写入空闲保持 `/ready` 200、gate open、pending 0；运行中 `openclaw agents add sub2` 3 s 内发现 5 个 sub2 库（共 15），三次 `chat.send` 后 2 s 内新增 3 个 legacy agent 库与 3 个 `thread_history_1.sqlite`（共 21，加样本库 22）；发布停滞与 `ctl pause` 捕获停摆均在 2 s 内使 `/ready` 503、主容器 NotReady、sidecar ready 且 `restarts=0`、`/live` 200、`ping` 可响应（分别 `staged=4136` / `wal_unread=4120`），修复目录或 `ctl resume` 后 1 s 内恢复；`ctl stop` 释放 22 个库；4 个 restore 样本（legacy 与 `.dbs` 嵌套）SHA-256 与快照一致、`PRAGMA integrity_check=ok`。
-- **证据与边界**：`results/openclaw-sidecar-gate-k3s-20261225.json`；完整记录见 `../../docs/zh-CN/validation-report.md` §22.5 与 `../../sidecar/README.zh-CN.md`。门禁只影响探针/Service 流量，不阻塞 OpenClaw 进程内写入；未覆盖持续模型 turn 负载、SIGKILL/宽限期到期、掉电与多副本写入。
-- **全新 Pod 空 durable 验证（真实 OpenClaw 镜像，2026-12-26）**：`tools/openclaw_fresh_pod_sidecar_e2e.mjs` 在 Ubuntu Docker 29.6.1 上用真实镜像 `agentteams-harness-openclaw:v1.2.8` 验证：sidecar 先于 Gateway 启动且 `/hot` 与 durable 均为空；Gateway ready 前，sidecar 动态发现并 seed 全局 `state/openclaw.sqlite`（首次 chat 前 `seq=12`、`db_size=1,458,176`，durable 快照同大小且 `integrity_check=ok`）；baseline chat 后共发现 8 个库（global state、`main` 与 6 个 `codex-home` 嵌套库；state `seq=29`、main `seq=7`）；换全新 `/hot` + 同一 durable 后 8 个库全部自动恢复（state/main SHA-256 与快照一致），Gateway 重启后历史保留，第二次 chat 使 main `seq` 7→20、state `seq` 41，最终快照含两个标记且 `integrity_check=ok`。50/50 断言通过，见 `results/openclaw-real-image-fresh-pod-sidecar-e2e-20261226.json` 与 `../../docs/zh-CN/validation-report.md` §25。单库 `run` 也在本地库已存在时自动 bootstrap 空 durable（`--local-db` 可覆盖）；sidecar 先于本地库出现时请用多 agent 模式或重启单库 sidecar。边界：Ubuntu Docker + ext4 bind mount，非 k3s/NFS；未覆盖持续模型 turn、SIGKILL/掉电、多副本与 `openclaw.json` 配置同步。
+- **证据与边界**：`results/openclaw-sidecar-gate-k3s-20261225.json`；完整记录见 `../../docs/zh-CN/validation-openclaw-sidecar.md` §22.5 与 `../../sidecar/README.zh-CN.md`。门禁只影响探针/Service 流量，不阻塞 OpenClaw 进程内写入；未覆盖持续模型 turn 负载、SIGKILL/宽限期到期、掉电与多副本写入。
+- **全新 Pod 空 durable 验证（真实 OpenClaw 镜像，2026-12-26）**：`tools/openclaw_fresh_pod_sidecar_e2e.mjs` 在 Ubuntu Docker 29.6.1 上用真实镜像 `agentteams-harness-openclaw:v1.2.8` 验证：sidecar 先于 Gateway 启动且 `/hot` 与 durable 均为空；Gateway ready 前，sidecar 动态发现并 seed 全局 `state/openclaw.sqlite`（首次 chat 前 `seq=12`、`db_size=1,458,176`，durable 快照同大小且 `integrity_check=ok`）；baseline chat 后共发现 8 个库（global state、`main` 与 6 个 `codex-home` 嵌套库；state `seq=29`、main `seq=7`）；换全新 `/hot` + 同一 durable 后 8 个库全部自动恢复（state/main SHA-256 与快照一致），Gateway 重启后历史保留，第二次 chat 使 main `seq` 7→20、state `seq` 41，最终快照含两个标记且 `integrity_check=ok`。50/50 断言通过，见 `results/openclaw-real-image-fresh-pod-sidecar-e2e-20261226.json` 与 `../../docs/zh-CN/validation-openclaw-sidecar.md` §25。单库 `run` 也在本地库已存在时自动 bootstrap 空 durable（`--local-db` 可覆盖）；sidecar 先于本地库出现时请用多 agent 模式或重启单库 sidecar。边界：Ubuntu Docker + ext4 bind mount，非 k3s/NFS；未覆盖持续模型 turn、SIGKILL/掉电、多副本与 `openclaw.json` 配置同步。

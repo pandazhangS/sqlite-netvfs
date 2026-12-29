@@ -223,7 +223,7 @@ node bench/bench.ts --rounds 100 --writers 8 --window-ms 2 --max-batch 64 \
 - 容器回环参考（同主机 Docker NFSv4.2，`bench/results/openclaw-e2e-nfs-opt1.json`…`-opt3.json`，3 次）：原版 13.6–14.8 turns/s、PERSIST 18.5–20.4、直连 NFS 全栈 245.0–261.6（约 17–19×）、本地热库 1,817.8–1,975.5（快照均值 88.9–113.1 ms / 最大 90.7–133.9 ms）。那里 PERSIST 读惩罚大得多，所以 `journal_cache` 帮助更明显；这些倍数属于特定环境。
 - **同一跨节点 PVC 上的同步 SnapshotApply**（`bench/results/openclaw-snapshot-apply-sync-k3s-crossnode-nfs.json`，7 个场景单次顺序运行，Node 24.24.0 / SQLite 3.54.1）：948.1 turns/s（p50 0.133 ms / p95 0.314 ms，为同次运行原版 68.4 的 13.9×），历史读取 p50 0.099 ms，删除 p50 0.304 ms。state 库 2.01 MB 快照冷恢复内部 23.25 ms（`local_copy` 15.72 ms、`quick_check` 4.88 ms、租约 3.59 ms）；5 库总启动 253.69 ms 包含 5 次 runtime-ops 统计库建表。持久写入每库 4 个 patch（state 205 KB journal + 205 KB apply；agent 各 94 KB + 94 KB），compaction 0；5 个 `snapshot.db` 全部 `integrity_check=ok` 且行数精确一致（725 会话 / 14,590 消息）。runtime ops 根因：冷启动 `nfs_read` 60.5% + `metadata_rpc` 18.9% + `verify_cpu` 18.8%；`patch_apply` `nfs_write` 50.7% + `local_io` 34.1%；warm 历史读取 `sql_table_lookup` 86–100%（本地热库 p50 0.024–0.038 ms，下一步是最近会话列表的覆盖索引）。同步定时器在主线程应用 patch（本次每次约 6 ms），需靠 turn 之间的让出驱动。
 - **NFSv3 PVC**（`bench/results/openclaw-e2e-k3s-nfsv3-pvc.json`、`openclaw-deltastream-k3s-nfsv3-pvc.json`，同一跨节点环境，`vers=3,hard,timeo=600,retrans=2,local_lock=none`）：`ported_snapshot_apply_sync` 为 597.7 turns/s（同次 v3 原版 28.8 的 20.8×、v3 组提交 113.0 的 5.3×），历史读取 p50 0.105 ms，state 冷恢复 28.50 ms（2.01 MB），5 个快照 `integrity_check=ok`、compaction 0。48 轮 DeltaStream：内联 Snapshot-apply 总写入 12.61 MB（全量快照 315.41 MB 的约 1/25），冷恢复 40.34 ms（delta golden 509.39 ms 的 1/12.6），driver 冷恢复 48.41 ms，崩溃重放 59.97–78.60 ms（1 patch / 10–22 页）。`local_lock=none` 把 SQLite 锁交给服务端 NLM；同节点双进程 `BEGIN IMMEDIATE` 竞争返回 `database is locked`，`ss -tn` 可见 nlockmgr 连接（跨节点 NLM 需在生产 NAS 上复验）。本实验 v3 吞吐为 v4.2 的 63%；可选协议时优先 v4.2。
-- 这是负载模拟，不是 OpenClaw 二进制实测；真实 `openclaw doctor`/Gateway 全链路仍属 H12。分层采纳与组合选型见 `../../docs/zh-CN/adoption-guide.md`，跨节点运行细节见 `../../docs/zh-CN/validation-report.md` §12 与 §15.3。
+- 这是负载模拟，不是 OpenClaw 二进制实测；真实 `openclaw doctor`/Gateway 全链路仍属 H12。分层采纳与组合选型见 `../../docs/zh-CN/adoption-guide.md`，跨节点运行细节见 `../../docs/zh-CN/validation-report.md` §12 与 `../../docs/zh-CN/validation-snapshot-apply.md` §15.3。
 
 ## DeltaStream 增量同步
 
@@ -324,7 +324,7 @@ Pod 部署前提（单属主进程，通常即容器 PID 1，所有访问经同�
 - `src/netvfs.c`：页校验 CRC32C 在 x86_64 上运行时派发到 SSE4.2，回退 slice-by-8；`NetFile.is_journal` 在 open 时缓存；`nf->writes` 改为原子 release-add（热路径不再取 `g_mu`）；直方图分桶用 `clz`。
 - 驱动（`snapshot-apply-sync.ts`、`snapshot-publisher-host.ts`、`sync-watchdog.ts`）：缓存语句分类（有界 Map）、缓存 Proxy 热方法闭包、关闭 metrics/runtime-ops 时跳过 `performance.now()`/`recordStatement`、只读控制块的 `workerNeedCheckpoint` 缓存，以及零 BigInt 的发布 `gate()`（4 个控制原子 + `nums32`）。
 - 实测：`checksum_t0` scan 52.0 → 9.3 ms（相对 plain 的校验开销 +614% → +38%），insert 69.1 → 55.1 ms，update 28.2 → 13.3 ms（`../../benchmarks/results/ext-perf-{before,after}.json`）；关闭 metrics 与 runtime-ops 时，事务内写 9.057 → 2.408 µs/op、query 10.761 → 6.054 µs/op、autocommit 写 72.55 → 57.01 µs/op（`bench/results/metrics-overhead-{before,after}.json`；本地 Windows 3 轮中位数，波动可达 ±30%）。
-- `runtimeOps` 默认开启并写本地 `runtime-ops.db`；生产低开销路径请传 `runtimeOps: false` 与 `metrics: false`。细节与限制见 [`../../docs/zh-CN/validation-report.md`](../../docs/zh-CN/validation-report.md) §21。
+- `runtimeOps` 默认开启并写本地 `runtime-ops.db`；生产低开销路径请传 `runtimeOps: false` 与 `metrics: false`。细节与限制见 [`../../docs/zh-CN/validation-openclaw-sidecar.md`](../../docs/zh-CN/validation-openclaw-sidecar.md) §21。
 
 ## 测试
 

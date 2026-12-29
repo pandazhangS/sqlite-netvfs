@@ -28,7 +28,7 @@ python3 examples/openclaw-migration/tools/openclaw_preflight.py /data
 - 用 SQLite backup API 或 `VACUUM INTO` 向 PVC 发布一致性快照，然后 `fsync(file)` → 原子 `rename()` → `fsync(dir)`。保留 N 份快照。
 - 启动时由 initContainer 从最新快照恢复。
 - 实测（250 ms 全量快照原型）：本地写入 2.6–3.2 万 txn/s；快照拷贝 mean 43.5 ms / max 56.6 ms，完整性 `ok`；最后一份快照滞后 8,049 行 ≈250 ms 的写入量。循环在每次发布后等待 250 ms，因此 RPO 上界为 250 ms + 拷贝耗时：**最坏观测 ≤307 ms**。
-- **增量发布（已实现，降低写放大）**：不再每个间隔拷贝整库，TS `SnapshotApply` 驱动/门面（或面向普通 SQLite 应用的形态 B Rust `netvfs-sidecar`）tail 本地 WAL，只把变更页以 `DSDELTA1` patch（`patches/patch-*.dsp`，IEEE CRC-32）发布并应用到 PVC 上物化的 `snapshot.db`；恢复时幂等重放 pending patch。默认：tick 20 ms、flush 间隔 100 ms、租约 TTL 10 s。实测 48 轮：持久写入 7.33 MB vs 全量快照 309.51 MB（约少 42×），0 compaction，最终 3 文件 7.07 MB，冷恢复 28.48 ms；同步门面 948.1 turns/s vs 原版 68.4（13.9×），state 冷恢复 23.25 ms；形态 B 真实 OpenClaw 2026.10.9 on k3s：9 patch / 128 页，正常关闭后 `snapshot.db` 与本地库逐字节一致（102,842 页 0 页不同），restore 1,024 ms。RPO = 最后已发布 patch + 最多一个 flush 窗口（默认 100 ms）+ tick，并配合 pending patch 重放。sidecar 必须在 SQLite checkpoint 或 unlink WAL 前运行；恢复仍拷贝整份快照（O(库大小)）；嵌入式形态 A 要求所有数据库访问都经同一属主门面，真实 OpenClaw 需用形态 B（验证报告 §18.3）。详见验证报告 §15–§16、§22 与 [`incremental-sync-pod-integration.md`](incremental-sync-pod-integration.md) §1.3。
+- **增量发布（已实现，降低写放大）**：不再每个间隔拷贝整库，TS `SnapshotApply` 驱动/门面（或面向普通 SQLite 应用的形态 B Rust `netvfs-sidecar`）tail 本地 WAL，只把变更页以 `DSDELTA1` patch（`patches/patch-*.dsp`，IEEE CRC-32）发布并应用到 PVC 上物化的 `snapshot.db`；恢复时幂等重放 pending patch。默认：tick 20 ms、flush 间隔 100 ms、租约 TTL 10 s。实测 48 轮：持久写入 7.33 MB vs 全量快照 309.51 MB（约少 42×），0 compaction，最终 3 文件 7.07 MB，冷恢复 28.48 ms；同步门面 948.1 turns/s vs 原版 68.4（13.9×），state 冷恢复 23.25 ms；形态 B 真实 OpenClaw 2026.10.9 on k3s：9 patch / 128 页，正常关闭后 `snapshot.db` 与本地库逐字节一致（102,842 页 0 页不同），restore 1,024 ms。RPO = 最后已发布 patch + 最多一个 flush 窗口（默认 100 ms）+ tick，并配合 pending patch 重放。sidecar 必须在 SQLite checkpoint 或 unlink WAL 前运行；恢复仍拷贝整份快照（O(库大小)）；嵌入式形态 A 要求所有数据库访问都经同一属主门面，真实 OpenClaw 需用形态 B（[`validation-openclaw-sidecar.md`](validation-openclaw-sidecar.md) §18.3）。详见[`validation-snapshot-apply.md`](validation-snapshot-apply.md) §15–§16、[`validation-openclaw-sidecar.md`](validation-openclaw-sidecar.md) §22 与 [`incremental-sync-pod-integration.md`](incremental-sync-pod-integration.md) §1.3。
 - 备选：Litestream/LTX sidecar 做持续复制。
 - 清单示例：`examples/k8s/local-hot-snapshot.yaml`（通用）以及 `examples/openclaw-migration/k8s/openclaw-local-hot-snapshot.yaml`。
 - 权衡：RPO = 快照间隔 + 拷贝耗时（250 ms + 均值 43.5 ms / 最大 56.6 ms；非优雅 Pod 丢失时最坏观测 ≤307 ms）；`emptyDir` 随 Pod 调度迁移丢失，必须测试恢复路径；全量快照成本 = 整库大小 × 频率。
@@ -55,7 +55,7 @@ PRAGMA cache_size = -65536;
 - 共享挂载绝不用 `WAL`（`-shm`/mmap 是主机本地的；第二个 NFS 客户端在 `PRAGMA journal_mode=WAL` 会报 `disk I/O error`）。
 - 绝不用 `nolock`；避免 `noac`（吞吐只有默认缓存的 0.4–0.7×）。使用 NFSv4.1/4.2、`hard,timeo=600,retrans=2`、默认缓存。
 - 在 AppArmor/容器下，确保进程能打开数据库并创建 `-journal`。
-- 如果应用可以保留本地热库，优先使用形态 A 增量发布（TS `SnapshotApply` 或形态 B `netvfs-sidecar`），而不是在共享挂载上直接跑 live SQLite；sidecar 路线也适用于真实 OpenClaw 这类多句柄应用（验证报告 §22）。
+- 如果应用可以保留本地热库，优先使用形态 A 增量发布（TS `SnapshotApply` 或形态 B `netvfs-sidecar`），而不是在共享挂载上直接跑 live SQLite；sidecar 路线也适用于真实 OpenClaw 这类多句柄应用（[`validation-openclaw-sidecar.md`](validation-openclaw-sidecar.md) §22）。
 - 如果目标存储元数据操作很便宜而 fsync 很贵，对比 `DELETE` 与 `PERSIST`；我们的 NFSv4.2 回环测试中元数据（`create+fsync+unlink` p50 5.61 ms）占主导。
 - 清单：`examples/k8s/rwx-nfs-single-writer.yaml`。
 
